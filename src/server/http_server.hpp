@@ -3361,7 +3361,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     eng.mtp_active = false;
                     size_t pf_end = ids.size() - 1;
                     size_t i = 0;
-                    int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : 1;
+                    int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : DenseVulkanEngine::MAX_PREFILL_B;
                     while (i < pf_end && !bg.cancel_req.load()) {
                         int bs = (int)std::min<size_t>((size_t)bs_cap, pf_end - i);
                         eng.prefill_multimodal_embeddings(&ids[i], mm_plan.img_embd_flat.data(),
@@ -3841,7 +3841,7 @@ static void run_http_server_managed(std::unique_ptr<DenseVulkanEngine> eng_ptr,
                     eng.mtp_active = false;
                     size_t pf_end = tok_ids.size() - 1;
                     size_t i = 0;
-                    int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : 1;
+                    int bs_cap = eng.model.cfg.is_moe ? std::max(1, eng.moe_prefill_b) : DenseVulkanEngine::MAX_PREFILL_B;
                     while (i < pf_end) {
                         if (oro_should_abort_request(sock)) { cancelled = true; break; }
                         int bs = (int)std::min<size_t>((size_t)bs_cap, pf_end - i);

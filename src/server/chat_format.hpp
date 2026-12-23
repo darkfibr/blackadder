@@ -1181,6 +1181,7 @@ static std::string cf_unescape_html_attr(const std::string& s) {
 
 static std::string cf_muse_esc(const std::string& s) {
     std::string o = cf_replace_all(s, "<|", "< |");
+    o = cf_replace_all(std::move(o), "< |oro_img_marker|>", "<|oro_img_marker|>"); // keep the internal image slot
     o = cf_replace_all(std::move(o), "<image>", "< image>");
     o = cf_replace_all(std::move(o), "<video>", "< video>");
     return o;

@@ -100,7 +100,8 @@
     }
 
     // 100.000% EXACT 17,408/17,408 BATCHED FORWARD PASS (0% dropped neurons! Used for BOTH Exact Speculative Verify & Fast Exact Prefill!)
-    void verify_batch(const int* tok_ids, int B, int pos0, bool skip_lm, int* out_next_toks, int* out_match_end = nullptr) {
+    void verify_batch(const int* tok_ids, int B, int pos0, bool skip_lm, int* out_next_toks, int* out_match_end = nullptr,
+                      const float* opt_img_embd = nullptr, const int* opt_embd_slot = nullptr) { // Muse Glimmer vision
         if (check_cancel_requested()) {
             if (out_match_end) *out_match_end = 0;
             return;
@@ -130,11 +131,15 @@
         std::vector<std::vector<float>> Xn_b(B, std::vector<float>(H));
         std::vector<std::vector<float>> Sub_b(B, std::vector<float>(H));
         for (int b = 0; b < B; ++b) {
-            int tid = (tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0;
-            const uint16_t* erow = model.embed_bf16.data() + (size_t)tid * H;
-            const float esc = C.embed_scale;
-            for (int i = 0; i < H; ++i) X_b[b][i] = bf16_to_f32(erow[i]) * esc;
-            if (C.embed_rms_norm) {
+            if (opt_img_embd && opt_embd_slot && opt_embd_slot[b] >= 0) {
+                std::memcpy(X_b[b].data(), opt_img_embd + (size_t)opt_embd_slot[b] * (size_t)H, (size_t)H * 4ULL);
+            } else {
+                int tid = (tok_ids[b] >= 0 && tok_ids[b] < V) ? tok_ids[b] : 0;
+                const uint16_t* erow = model.embed_bf16.data() + (size_t)tid * H;
+                const float esc = C.embed_scale;
+                for (int i = 0; i < H; ++i) X_b[b][i] = bf16_to_f32(erow[i]) * esc;
+            }
+            if (C.embed_rms_norm) { // applies to image embeddings too (llama.cpp muse-glimmer.cpp "embd_norm")
                 double ss = 0.0;
                 for (int i = 0; i < H; ++i) ss += (double)X_b[b][i] * (double)X_b[b][i];
                 float inv = 1.0f / std::sqrt((float)(ss / (double)H) + C.rms_norm_eps);
@@ -1075,6 +1080,13 @@
     void prefill_multimodal_embeddings(const int* tok_ids, const float* img_embd_flat, const int* embd_slot_map,
                                        const vision::VisionTokenCoord* mrope_coords, int B, int pos0,
                                        bool skip_lm = true, int* out_next_toks = nullptr, int* out_match_end = nullptr) {
+        if (vision_w.cfg.is_glimmer && !model.cfg.is_moe && skip_lm) { // dense decoder, plain 1D positions
+            const int cap = all_gpu_batch_active ? MAX_PREFILL_B : MAX_SPEC_B;
+            for (int off = 0; off < B; off += cap)
+                verify_batch(tok_ids + off, std::min(cap, B - off), pos0 + off, true, nullptr, nullptr,
+                             img_embd_flat, embd_slot_map ? embd_slot_map + off : nullptr);
+            return;
+        }
         prefill_moe_batch(tok_ids, B, pos0, skip_lm, out_next_toks, out_match_end,
                           img_embd_flat, embd_slot_map, mrope_coords);
     }

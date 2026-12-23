@@ -6,8 +6,10 @@
 //   4. 2x2 spatial merge patch reorder + ViT positions_yx parity vs mtmd-subcontext.cpp
 //   5. Decoder M-RoPE (t, y, x) coordinate layout & IMRoPE sections=[11,11,10,0] partition
 //   6. Base64 decode, data:image/... URI parsing, and OpenAI multimodal JSON content extraction
+//   7. Muse Glimmer grid selection, Pillow-exact Lanczos resize, and window layout
 #include "vision_encoder.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -272,12 +274,58 @@ static void test_base64_and_openai_multimodal_json() {
     g_pass++;
 }
 
+static void test_muse_glimmer_frontend() {
+    // Grids produced by llama.cpp (PR #35153) for the same source sizes, in merged tokens
+    const int g[5][4] = {{1100, 800, 37, 27}, {300, 170, 11, 6}, {2600, 420, 79, 12}, {640, 488, 22, 17}, {1344, 756, 42, 24}};
+    for (const auto& c : g) {
+        int w = 0, h = 0;
+        glimmer_target_size(c[0], c[1], 28, 1024, w, h);
+        check(w == c[2] * 28 && h == c[3] * 28, "glimmer grid mismatch");
+    }
+
+    // Lanczos must be byte-exact with Pillow: FNV-1a of Image.resize(size, LANCZOS) on the same 9x7 pattern
+    std::vector<uint8_t> src;
+    for (int y = 0; y < 7; ++y)
+        for (int x = 0; x < 9; ++x)
+            for (int v : {x * 37 + y * 91, x * x * 13 + y * 7, x * y * 29}) src.push_back((uint8_t)(v % 256));
+    auto resized_hash = [&](int w, int h) {
+        std::vector<uint8_t> d((size_t)w * h * 3);
+        resize_lanczos_rgb(src.data(), 9, 7, d.data(), w, h);
+        uint32_t f = 2166136261u;
+        for (uint8_t b : d) f = (f ^ b) * 16777619u;
+        return f;
+    };
+    check(resized_hash(5, 4) == 0x814b41f7u, "lanczos downscale differs from Pillow");
+    check(resized_hash(12, 8) == 0xe41e2708u, "lanczos upscale differs from Pillow");
+
+    // Windows: every patch once, 1-indexed positions, each window inside one 32x32 block
+    auto L = build_glimmer_layout(37, 27, 2, 32);
+    check(L.windows.size() == 6 && L.token_of.size() == 37u * 27u, "glimmer window count");
+    std::vector<int> seen(74 * 54, 0);
+    uint32_t next = 0;
+    for (const auto& w : L.windows) {
+        check(w.first == next, "glimmer windows not contiguous");
+        next += w.second;
+        const int by = (L.pos_hw[w.first * 2] - 1) / 32, bx = (L.pos_hw[w.first * 2 + 1] - 1) / 32;
+        for (uint32_t i = w.first; i < next; ++i) {
+            const int y = L.pos_hw[i * 2] - 1, x = L.pos_hw[i * 2 + 1] - 1;
+            check(y / 32 == by && x / 32 == bx, "patch outside its window");
+            seen[y * 74 + x]++;
+        }
+    }
+    check(next == seen.size() && std::count(seen.begin(), seen.end(), 1) == (long)seen.size(), "patch coverage");
+
+    std::printf("[PASS] test_muse_glimmer_frontend (grid, Pillow-exact Lanczos, attention windows)\n");
+    g_pass++;
+}
+
 int main() {
     test_image_decode_and_preproc();
     test_smart_resize();
     test_pos_emb_bilinear_and_spatial_merge();
     test_mrope_and_imrope_sections();
     test_base64_and_openai_multimodal_json();
-    std::printf("\n[ALL PASS] %d/5 vision frontend unit tests passed (ASan+UBSan ready).\n", g_pass);
+    test_muse_glimmer_frontend();
+    std::printf("\n[ALL PASS] %d/6 vision frontend unit tests passed (ASan+UBSan ready).\n", g_pass);
     return 0;
 }

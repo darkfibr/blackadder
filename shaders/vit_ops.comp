@@ -19,7 +19,8 @@
 //   2: Add bias (+ optional tanh GELU + optional zero-padding from valid_cols..stride)
 //        grid=(ceil(N_rows * stride / 128), 1, 1) x 128
 //        b0=x[N, stride] (in-place), b1=misc (bias[valid_cols] at off0), b2=x[N, stride], b3=unused
-//        flags: b0 = apply GELU (exact tanh matching GGML_OP_GELU), b1 = residual mode (b0=x_res, b2=y_add -> b0 += y_add + bias)
+//        flags: b0 = apply GELU (exact tanh matching GGML_OP_GELU), b1 = residual mode (b0=x_res, b2=y_add -> b0 += y_add + bias),
+//               b2 = apply exact erf GELU (Muse Glimmer, matching GGML_UNARY_OP_GELU_ERF)
 //   3: Residual add: dst[i] += src[i]
 //        grid=(ceil(N_elem / 256), 1, 1) x 128
 //        b0=src, b1=unused, b2=dst (in-place), b3=unused
@@ -28,9 +29,11 @@
 //        b0=qkv[N, 3*H], b1=unused, b2=unused, b3=pos[N] (ivec2(y, x))
 //        Rotates pair (k, k + D/2) for k in [0..D/2-1]: k < D/4 uses y, k >= D/4 uses x;
 //        inv_freq = pow(rope_theta, -2.0 * (k % (D/4)) / (D/2)) = pow(10000.0, -(k % 18) / 18.0) for D=72.
+//        off0=1 (Muse Glimmer): same frequencies, but rotates adjacent pairs (2k, 2k+1) and k < D/4 uses x, k >= D/4 uses y.
 //   5: Bidirectional full ViT self-attention (O(1) memory online softmax, 4 query tokens/WG, D <= 128)
 //        grid=(n_head, ceil(N_patches / 4), 1) x 128
 //        b0=qkv[N, 3*H], b1=unused, b2=aout[N, H], b3=unused
+//        off0 = first token: attends within [off0, off0 + N) only (Muse Glimmer windows; 0 = full attention)
 //   6: 2x2 Spatial merge reorder: [grid_h, grid_w, C] -> [ph*pw, 4*C] in (ty, tx, dy, dx) order
 //        grid=(ceil(N_patches * C / 128), 1, 1) x 128
 //        b0=in[grid_h*grid_w, C], b1=unused, b2=out[N_patches, C], b3=unused
@@ -84,6 +87,15 @@ float gelu_tanh(float x) {
     float u = 0.7978845608028654 * (x + 0.044715 * x * x * x);
     u = clamp(u, -10.0, 10.0);
     return 0.5 * x * (1.0 + tanh(u));
+}
+
+float gelu_erf(float x) {
+    // 0.5 * x * (1 + erf(x / sqrt(2))), erf by Abramowitz & Stegun 7.1.26 (|err| <= 1.5e-7)
+    float z = abs(x) * 0.7071067811865476;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float q = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float half_erfc = 0.5 * q * exp(-z * z);
+    return x * (x >= 0.0 ? 1.0 - half_erfc : half_erfc);
 }
 
 void main() {
@@ -159,6 +171,7 @@ void main() {
         float v = do_res ? (buf_out[idx] + buf_in[idx] + misc[pc.off0 + col])
                          : (buf_in[idx] + misc[pc.off0 + col]);
         if (do_gelu) v = gelu_tanh(v);
+        else if ((pc.flags & 4u) != 0u) v = gelu_erf(v);
         buf_out[idx] = v;
         return;
     }
@@ -192,17 +205,20 @@ void main() {
 
         ivec2 pyx = pos_yx[p]; // (.x = y, .y = x)
         uint k    = tid;
-        float pos_f = (k < sect) ? float(pyx.x) : float(pyx.y);
+        bool adj    = (pc.off0 == 1u);
+        float pos_f = ((k < sect) != adj) ? float(pyx.x) : float(pyx.y);
         uint s_idx  = (k < sect) ? k : (k - sect);
         float ang   = pos_f * pow(pc.rope_theta, -2.0 * float(s_idx) / float(half_d));
         float cs    = cos(ang);
         float sn    = sin(ang);
 
         uint base = p * (3u * H) + (is_k ? H : 0u) + h * D;
-        float x0  = buf_in[base + k];
-        float x1  = buf_in[base + k + half_d];
-        buf_in[base + k]          = x0 * cs - x1 * sn;
-        buf_in[base + k + half_d] = x0 * sn + x1 * cs;
+        uint i0   = base + (adj ? 2u * k : k);
+        uint i1   = adj ? i0 + 1u : i0 + half_d;
+        float x0  = buf_in[i0];
+        float x1  = buf_in[i1];
+        buf_in[i0] = x0 * cs - x1 * sn;
+        buf_in[i1] = x0 * sn + x1 * cs;
         return;
     }
 
@@ -233,7 +249,8 @@ void main() {
         const float LOG2E = 1.4426950408889634;
         float scale_log2 = pc.eps_or_sc * LOG2E;
         uint stride_qkv  = 3u * H;
-        uint h_off       = h * D;
+        uint h_off       = h * D + pc.off0 * stride_qkv;
+        uint o_off       = h * D + pc.off0 * H;
         uint q_base      = q_tok * stride_qkv + h_off;
 
         if (D == 72u && gl_SubgroupSize == 32u && gl_NumSubgroups == 4u) {
@@ -377,7 +394,7 @@ void main() {
 
             if (is_active) {
                 float inv_l = 1.0 / (l_sum + 1e-12);
-                uint o_base = q_tok * H + h_off;
+                uint o_base = q_tok * H + o_off;
                 buf_out[o_base + d_lo]      = o0 * inv_l;
                 buf_out[o_base + d_lo + 1u] = o1 * inv_l;
                 if (lane < 4u) {
@@ -438,7 +455,7 @@ void main() {
 
         if (is_active) {
             float inv_l = 1.0 / (l_sum + 1e-12);
-            uint o_base = q_tok * H + h_off;
+            uint o_base = q_tok * H + o_off;
             if (lane < D)       buf_out[o_base + lane]       = o0 * inv_l;
             if (lane + 32u < D) buf_out[o_base + lane + 32u] = o1 * inv_l;
             if (lane + 64u < D) buf_out[o_base + lane + 64u] = o2 * inv_l;
