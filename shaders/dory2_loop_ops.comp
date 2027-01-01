@@ -1,0 +1,763 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// BLACKADDER v2.8 Pure Vulkan 1.2 — Dory 2.0 Loop Ops & Lossless BF16 Linear
+// Matches locked ABI #54 verbatim (Dory2LoopPC = 64 B, 7 bindings).
+// [v2.8-perf] Coalesced 128-bit vec4 unrolled fast paths for mode 1 (rmsnorm_film) & mode 7 (res_norm),
+// single-barrier wg_sum_256, B==1 division elimination, and mode 5 fused state_update.bias (flags & 2).
+// Note: gl_WorkGroupSize.x is specialized to 256 via local_size_x=256;
+// mode=6 uses the first 128 lanes (4 warps x 32 lanes, 1 output row per 32-lane warp)
+// OR all 256 lanes cleanly (8 rows/WG would change dispatch grid; keeping 4 rows/WG =
+// (ceil(dim/4), B, 1) using active lanes tid < 128 matches ABI #54 dispatch 1:1!).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer          BufX   { float X[]; };
+layout(std430, binding = 1) readonly buffer BufY   { float Y[]; };
+layout(std430, binding = 2) readonly buffer BufAux { float Aux[]; };
+layout(std430, binding = 3) readonly buffer Misc   { float misc[]; };
+layout(std430, binding = 4) buffer          Conv   { float conv_st[]; };
+layout(std430, binding = 5) readonly buffer Wbf16  { uint W16[]; };
+layout(std430, binding = 6) buffer          OutBuf { float Out[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;      // 0=conv1d_silu, 1=rmsnorm_film, 2=res_post_gate, 3=adapter_gate, 4=bias_act, 5=exit_blend, 6=bf16_linear, 7=res_norm, 8=loop_entry_fuse, 9=q_linear_agate
+    uint layer_idx; // GDP virt layer idx (mode 0)
+    uint B;         // batch rows (>=1)
+    uint dim;       // conv_dim (0) | H (1,2,5,7,8) | R or dim (3,4) | out_features M (6,9)
+    uint K;         // d_conv=4 (0) | in_features K (6,9)
+    uint off0;      // mode-specific offset
+    uint off1;      // mode-specific offset
+    uint off2;      // mode-specific offset
+    uint norm_off;  // float offset in Misc for RMSNorm weight (mode 1/7/8) or state_update bias (mode 5, flags&2)
+    uint x_off;     // float offset in BufX
+    uint y_off;     // float offset in BufY
+    uint out_off;   // float offset in Out
+    float eps;      // rms_norm_eps (1e-5)
+    uint flags;     // mode-specific bits
+    uint pad0;      // 0
+    uint pad1;      // 0
+} pc;
+
+shared float s_red[32];
+
+// Called once per workgroup invocation (mode 1, mode 7, mode 8 only): trailing barrier not needed.
+float wg_sum_256(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
+    return tot;
+}
+
+vec4 ld4_x(uint i) { return vec4(X[i],    X[i + 1u],    X[i + 2u],    X[i + 3u]); }
+vec4 ld4_y(uint i) { return vec4(Y[i],    Y[i + 1u],    Y[i + 2u],    Y[i + 3u]); }
+vec4 ld4_a(uint i) { return vec4(Aux[i],  Aux[i + 1u],  Aux[i + 2u],  Aux[i + 3u]); }
+vec4 ld4_m(uint i) { return vec4(misc[i], misc[i + 1u], misc[i + 2u], misc[i + 3u]); }
+vec4 ld4_o(uint i) { return vec4(Out[i],  Out[i + 1u],  Out[i + 2u],  Out[i + 3u]); }
+uvec4 ld4_w(uint i) { return uvec4(W16[i], W16[i + 1u], W16[i + 2u], W16[i + 3u]); }
+void st4_x(uint i, vec4 v) { X[i]       = v.x; X[i + 1u]       = v.y; X[i + 2u]       = v.z; X[i + 3u]       = v.w; }
+void st4_c(uint i, vec4 v) { conv_st[i] = v.x; conv_st[i + 1u] = v.y; conv_st[i + 2u] = v.z; conv_st[i + 3u] = v.w; }
+void st4_o(uint i, vec4 v) { Out[i]     = v.x; Out[i + 1u]     = v.y; Out[i + 2u]     = v.z; Out[i + 3u]     = v.w; }
+
+float dot4_i8(uint w, vec4 x) {
+    return fma(float(bitfieldExtract(int(w),  0, 8)), x.x,
+           fma(float(bitfieldExtract(int(w),  8, 8)), x.y,
+           fma(float(bitfieldExtract(int(w), 16, 8)), x.z,
+               float(bitfieldExtract(int(w), 24, 8)) * x.w)));
+}
+
+float dot16_i8(uvec4 q, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    return (dot4_i8(q.x, x0) + dot4_i8(q.y, x1)) + (dot4_i8(q.z, x2) + dot4_i8(q.w, x3));
+}
+
+float dot8_s4_raw(uint w, vec4 x0, vec4 x1) {
+    const uint MAGIC = 0x64006400u;
+    vec2 a = unpackHalf2x16(( w         & 0x000F000Fu) | MAGIC);
+    vec2 b = unpackHalf2x16(((w >>  4u) & 0x000F000Fu) | MAGIC);
+    vec2 c = unpackHalf2x16(((w >>  8u) & 0x000F000Fu) | MAGIC);
+    vec2 d = unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | MAGIC);
+    return fma(a.x, x0.x, fma(a.y, x0.y, fma(b.x, x0.z, fma(b.y, x0.w,
+           fma(c.x, x1.x, fma(c.y, x1.y, fma(d.x, x1.z, d.y * x1.w)))))));
+}
+
+float red32(float v) {
+    if (gl_SubgroupSize == 32u) {
+        return subgroupAdd(v);
+    }
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float safe_silu(float x) {
+    return (x < -88.0) ? 0.0 : (x / (1.0 + exp(-x)));
+}
+
+float safe_softplus(float x) {
+    return (x > 20.0) ? x : ((x < -80.0) ? 0.0 : log(1.0 + exp(x)));
+}
+
+float safe_sigmoid(float x) {
+    return (x < -88.0) ? 0.0 : (1.0 / (1.0 + exp(-x)));
+}
+
+float apply_act(float v, uint act) {
+    if (act == 1u) return safe_silu(v);
+    if (act == 2u) {
+        float r = max(v, 0.0);
+        return r * r;
+    }
+    return v;
+}
+
+float load_bf16_elem(uint word_base, uint rel_elem) {
+    uint w = W16[word_base + (rel_elem >> 1u)];
+    return uintBitsToFloat(((rel_elem & 1u) != 0u) ? (w & 0xFFFF0000u) : (w << 16u));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // mode 0: Causal depthwise Conv1d (K=4 fast path + generic K>=2) + SiLU
+    // Dispatch: ((dim + 255) / 256, 1, 1) x 256
+    if (pc.mode == 0u) {
+        uint c = gl_GlobalInvocationID.x;
+        if (c >= pc.dim || pc.K < 2u) return;
+
+        uint hist_len = pc.K - 1u;
+        uint st_base  = pc.layer_idx * hist_len * pc.dim;
+        uint w_base   = pc.off0 + c * pc.K;
+
+        if (pc.K == 4u) {
+            float h0 = conv_st[st_base + 0u * pc.dim + c];
+            float h1 = conv_st[st_base + 1u * pc.dim + c];
+            float h2 = conv_st[st_base + 2u * pc.dim + c];
+            float w0 = misc[w_base + 0u];
+            float w1 = misc[w_base + 1u];
+            float w2 = misc[w_base + 2u];
+            float w3 = misc[w_base + 3u];
+            for (uint t = 0u; t < pc.B; ++t) {
+                float x = X[pc.x_off + t * pc.dim + c];
+                float acc = fma(h0, w0, fma(h1, w1, fma(h2, w2, x * w3)));
+                Out[pc.out_off + t * pc.dim + c] = safe_silu(acc);
+                h0 = h1;
+                h1 = h2;
+                h2 = x;
+            }
+            conv_st[st_base + 0u * pc.dim + c] = h0;
+            conv_st[st_base + 1u * pc.dim + c] = h1;
+            conv_st[st_base + 2u * pc.dim + c] = h2;
+            return;
+        }
+
+        // Generic K >= 2 fallback (oldest -> newest)
+        for (uint t = 0u; t < pc.B; ++t) {
+            float x = X[pc.x_off + t * pc.dim + c];
+            float acc = x * misc[w_base + hist_len];
+            for (uint j = 0u; j < hist_len; ++j) {
+                float hj = conv_st[st_base + j * pc.dim + c];
+                acc = fma(hj, misc[w_base + j], acc);
+            }
+            for (uint j = 0u; j + 1u < hist_len; ++j) {
+                conv_st[st_base + j * pc.dim + c] = conv_st[st_base + (j + 1u) * pc.dim + c];
+            }
+            conv_st[st_base + (hist_len - 1u) * pc.dim + c] = x;
+            Out[pc.out_off + t * pc.dim + c] = safe_silu(acc);
+        }
+        return;
+    }
+
+    // mode 1: RMSNorm + optional FiLM (flags&1) + optional h_in*input_mix (flags&2)
+    // Dispatch: (B, 1, 1) x 256 (safe when Out == X)
+    if (pc.mode == 1u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.B) return;
+
+        uint xb = pc.x_off + b * pc.dim;
+        uint yb = pc.y_off + b * pc.dim;
+        uint ob = pc.out_off + b * pc.dim;
+        bool do_film = (pc.flags & 1u) != 0u;
+        bool do_mix  = (pc.flags & 2u) != 0u;
+
+        // Fast canonical path: dim == 3072 (exact 3 x vec4 per thread, branch-free coalesced b128 loads/stores)
+        if (pc.dim == 3072u) {
+            uint i0 = tid * 4u;
+            uint i1 = i0 + 1024u;
+            uint i2 = i0 + 2048u;
+            vec4 x0 = ld4_x(xb + i0);
+            vec4 x1 = ld4_x(xb + i1);
+            vec4 x2 = ld4_x(xb + i2);
+            vec4 w0 = ld4_m(pc.norm_off + i0);
+            vec4 w1 = ld4_m(pc.norm_off + i1);
+            vec4 w2 = ld4_m(pc.norm_off + i2);
+            float ss = dot(x0, x0) + dot(x1, x1) + dot(x2, x2);
+            float inv_rms = inversesqrt(wg_sum_256(ss) / 3072.0 + pc.eps);
+            vec4 u0 = x0 * inv_rms * w0;
+            vec4 u1 = x1 * inv_rms * w1;
+            vec4 u2 = x2 * inv_rms * w2;
+            if (do_film) {
+                u0 = fma(u0, vec4(1.0) + ld4_a(pc.off0 + i0), ld4_a(pc.off1 + i0));
+                u1 = fma(u1, vec4(1.0) + ld4_a(pc.off0 + i1), ld4_a(pc.off1 + i1));
+                u2 = fma(u2, vec4(1.0) + ld4_a(pc.off0 + i2), ld4_a(pc.off1 + i2));
+            }
+            if (do_mix) {
+                u0 = fma(ld4_y(yb + i0), ld4_a(pc.off2 + i0), u0);
+                u1 = fma(ld4_y(yb + i1), ld4_a(pc.off2 + i1), u1);
+                u2 = fma(ld4_y(yb + i2), ld4_a(pc.off2 + i2), u2);
+            }
+            st4_o(ob + i0, u0);
+            st4_o(ob + i1, u1);
+            st4_o(ob + i2, u2);
+            return;
+        }
+
+        // General 4-aligned dim <= 4096 path: 4 explicit vec4 registers (zero dynamic array indexing / vmcnt stalls)
+        if ((pc.dim & 3u) == 0u && pc.dim <= 4096u) {
+            uint i0 = tid * 4u;
+            uint i1 = i0 + 1024u;
+            uint i2 = i0 + 2048u;
+            uint i3 = i0 + 3072u;
+            bool v0 = (i0 < pc.dim);
+            bool v1 = (i1 < pc.dim);
+            bool v2 = (i2 < pc.dim);
+            bool v3 = (i3 < pc.dim);
+            vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
+            float ss = 0.0;
+            if (v0) { x0 = ld4_x(xb + i0); ss += dot(x0, x0); }
+            if (v1) { x1 = ld4_x(xb + i1); ss += dot(x1, x1); }
+            if (v2) { x2 = ld4_x(xb + i2); ss += dot(x2, x2); }
+            if (v3) { x3 = ld4_x(xb + i3); ss += dot(x3, x3); }
+            float inv_rms = inversesqrt(wg_sum_256(ss) / float(pc.dim) + pc.eps);
+            if (v0) {
+                vec4 u0 = x0 * inv_rms * ld4_m(pc.norm_off + i0);
+                if (do_film) u0 = fma(u0, vec4(1.0) + ld4_a(pc.off0 + i0), ld4_a(pc.off1 + i0));
+                if (do_mix)  u0 = fma(ld4_y(yb + i0), ld4_a(pc.off2 + i0), u0);
+                st4_o(ob + i0, u0);
+            }
+            if (v1) {
+                vec4 u1 = x1 * inv_rms * ld4_m(pc.norm_off + i1);
+                if (do_film) u1 = fma(u1, vec4(1.0) + ld4_a(pc.off0 + i1), ld4_a(pc.off1 + i1));
+                if (do_mix)  u1 = fma(ld4_y(yb + i1), ld4_a(pc.off2 + i1), u1);
+                st4_o(ob + i1, u1);
+            }
+            if (v2) {
+                vec4 u2 = x2 * inv_rms * ld4_m(pc.norm_off + i2);
+                if (do_film) u2 = fma(u2, vec4(1.0) + ld4_a(pc.off0 + i2), ld4_a(pc.off1 + i2));
+                if (do_mix)  u2 = fma(ld4_y(yb + i2), ld4_a(pc.off2 + i2), u2);
+                st4_o(ob + i2, u2);
+            }
+            if (v3) {
+                vec4 u3 = x3 * inv_rms * ld4_m(pc.norm_off + i3);
+                if (do_film) u3 = fma(u3, vec4(1.0) + ld4_a(pc.off0 + i3), ld4_a(pc.off1 + i3));
+                if (do_mix)  u3 = fma(ld4_y(yb + i3), ld4_a(pc.off2 + i3), u3);
+                st4_o(ob + i3, u3);
+            }
+            return;
+        }
+
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float xv = X[xb + i];
+            ss = fma(xv, xv, ss);
+        }
+        float inv_rms = inversesqrt(wg_sum_256(ss) / float(pc.dim) + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float u = X[xb + i] * inv_rms * misc[pc.norm_off + i];
+            if (do_film) {
+                u = fma(u, 1.0 + Aux[pc.off0 + i], Aux[pc.off1 + i]);
+            }
+            if (do_mix) {
+                u = fma(Y[yb + i], Aux[pc.off2 + i], u);
+            }
+            Out[ob + i] = u;
+        }
+        return;
+    }
+
+    // mode 7: fused residual_post_gate (in-place on X) + next-layer RMSNorm + optional FiLM -> Out
+    //   X[xb+i] = fma(Y[yb+i], prev_cond ? (1+Aux[off0+i]) : 1, X[xb+i])
+    //   Out[ob+i] = rmsnorm(X) * misc[norm_off+i] * (next_cond ? (1+Aux[off1+i]) : 1) + (next_cond ? Aux[off2+i] : 0)
+    //   flags: bit0 = prev_has_cond, bit1 = next_has_cond
+    // Dispatch: (B, 1, 1) x 256
+    if (pc.mode == 7u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.B) return;
+
+        uint xb = pc.x_off + b * pc.dim;
+        uint yb = pc.y_off + b * pc.dim;
+        uint ob = pc.out_off + b * pc.dim;
+        bool prev_cond = (pc.flags & 1u) != 0u;
+        bool next_cond = (pc.flags & 2u) != 0u;
+
+        // Fast canonical path: dim == 3072 (exact 3 x vec4 per thread, branch-free coalesced b128 loads/stores)
+        if (pc.dim == 3072u) {
+            uint i0 = tid * 4u;
+            uint i1 = i0 + 1024u;
+            uint i2 = i0 + 2048u;
+            vec4 x0 = ld4_x(xb + i0);
+            vec4 x1 = ld4_x(xb + i1);
+            vec4 x2 = ld4_x(xb + i2);
+            vec4 y0 = ld4_y(yb + i0);
+            vec4 y1 = ld4_y(yb + i1);
+            vec4 y2 = ld4_y(yb + i2);
+            if (prev_cond) {
+                vec4 g0 = vec4(1.0) + ld4_a(pc.off0 + i0);
+                vec4 g1 = vec4(1.0) + ld4_a(pc.off0 + i1);
+                vec4 g2 = vec4(1.0) + ld4_a(pc.off0 + i2);
+                x0 = fma(y0, g0, x0);
+                x1 = fma(y1, g1, x1);
+                x2 = fma(y2, g2, x2);
+            } else {
+                x0 += y0;
+                x1 += y1;
+                x2 += y2;
+            }
+            st4_x(xb + i0, x0);
+            st4_x(xb + i1, x1);
+            st4_x(xb + i2, x2);
+            float ss = dot(x0, x0) + dot(x1, x1) + dot(x2, x2);
+            vec4 w0 = ld4_m(pc.norm_off + i0);
+            vec4 w1 = ld4_m(pc.norm_off + i1);
+            vec4 w2 = ld4_m(pc.norm_off + i2);
+            float inv_rms = inversesqrt(wg_sum_256(ss) / 3072.0 + pc.eps);
+            vec4 u0 = x0 * inv_rms * w0;
+            vec4 u1 = x1 * inv_rms * w1;
+            vec4 u2 = x2 * inv_rms * w2;
+            if (next_cond) {
+                vec4 gm0 = vec4(1.0) + ld4_a(pc.off1 + i0);
+                vec4 gm1 = vec4(1.0) + ld4_a(pc.off1 + i1);
+                vec4 gm2 = vec4(1.0) + ld4_a(pc.off1 + i2);
+                vec4 bt0 = ld4_a(pc.off2 + i0);
+                vec4 bt1 = ld4_a(pc.off2 + i1);
+                vec4 bt2 = ld4_a(pc.off2 + i2);
+                u0 = fma(u0, gm0, bt0);
+                u1 = fma(u1, gm1, bt1);
+                u2 = fma(u2, gm2, bt2);
+            }
+            st4_o(ob + i0, u0);
+            st4_o(ob + i1, u1);
+            st4_o(ob + i2, u2);
+            return;
+        }
+
+        // General 4-aligned dim <= 4096 path: 4 explicit vec4 registers (zero dynamic array indexing / vmcnt stalls)
+        if ((pc.dim & 3u) == 0u && pc.dim <= 4096u) {
+            uint i0 = tid * 4u;
+            uint i1 = i0 + 1024u;
+            uint i2 = i0 + 2048u;
+            uint i3 = i0 + 3072u;
+            bool v0 = (i0 < pc.dim);
+            bool v1 = (i1 < pc.dim);
+            bool v2 = (i2 < pc.dim);
+            bool v3 = (i3 < pc.dim);
+            vec4 x0 = vec4(0.0), x1 = vec4(0.0), x2 = vec4(0.0), x3 = vec4(0.0);
+            float ss = 0.0;
+            if (v0) {
+                vec4 g0 = prev_cond ? (vec4(1.0) + ld4_a(pc.off0 + i0)) : vec4(1.0);
+                x0 = fma(ld4_y(yb + i0), g0, ld4_x(xb + i0));
+                st4_x(xb + i0, x0);
+                ss += dot(x0, x0);
+            }
+            if (v1) {
+                vec4 g1 = prev_cond ? (vec4(1.0) + ld4_a(pc.off0 + i1)) : vec4(1.0);
+                x1 = fma(ld4_y(yb + i1), g1, ld4_x(xb + i1));
+                st4_x(xb + i1, x1);
+                ss += dot(x1, x1);
+            }
+            if (v2) {
+                vec4 g2 = prev_cond ? (vec4(1.0) + ld4_a(pc.off0 + i2)) : vec4(1.0);
+                x2 = fma(ld4_y(yb + i2), g2, ld4_x(xb + i2));
+                st4_x(xb + i2, x2);
+                ss += dot(x2, x2);
+            }
+            if (v3) {
+                vec4 g3 = prev_cond ? (vec4(1.0) + ld4_a(pc.off0 + i3)) : vec4(1.0);
+                x3 = fma(ld4_y(yb + i3), g3, ld4_x(xb + i3));
+                st4_x(xb + i3, x3);
+                ss += dot(x3, x3);
+            }
+            float inv_rms = inversesqrt(wg_sum_256(ss) / float(pc.dim) + pc.eps);
+            if (v0) {
+                vec4 u0 = x0 * inv_rms * ld4_m(pc.norm_off + i0);
+                if (next_cond) u0 = fma(u0, vec4(1.0) + ld4_a(pc.off1 + i0), ld4_a(pc.off2 + i0));
+                st4_o(ob + i0, u0);
+            }
+            if (v1) {
+                vec4 u1 = x1 * inv_rms * ld4_m(pc.norm_off + i1);
+                if (next_cond) u1 = fma(u1, vec4(1.0) + ld4_a(pc.off1 + i1), ld4_a(pc.off2 + i1));
+                st4_o(ob + i1, u1);
+            }
+            if (v2) {
+                vec4 u2 = x2 * inv_rms * ld4_m(pc.norm_off + i2);
+                if (next_cond) u2 = fma(u2, vec4(1.0) + ld4_a(pc.off1 + i2), ld4_a(pc.off2 + i2));
+                st4_o(ob + i2, u2);
+            }
+            if (v3) {
+                vec4 u3 = x3 * inv_rms * ld4_m(pc.norm_off + i3);
+                if (next_cond) u3 = fma(u3, vec4(1.0) + ld4_a(pc.off1 + i3), ld4_a(pc.off2 + i3));
+                st4_o(ob + i3, u3);
+            }
+            return;
+        }
+
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float g = prev_cond ? (1.0 + Aux[pc.off0 + i]) : 1.0;
+            float xv = fma(Y[yb + i], g, X[xb + i]);
+            X[xb + i] = xv;
+            ss = fma(xv, xv, ss);
+        }
+        float inv_rms = inversesqrt(wg_sum_256(ss) / float(pc.dim) + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float u = X[xb + i] * inv_rms * misc[pc.norm_off + i];
+            if (next_cond) u = fma(u, 1.0 + Aux[pc.off1 + i], Aux[pc.off2 + i]);
+            Out[ob + i] = u;
+        }
+        return;
+    }
+
+    // mode 2: residual_post_gate — Out = X + Y * ((flags&1) ? (1 + Aux[off0+i]) : 1)
+    // Dispatch: ((B*dim + 255) / 256, 1, 1) x 256 (safe when Out == X)
+    if (pc.mode == 2u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.B * pc.dim;
+        if (idx >= total) return;
+        uint i = (pc.B == 1u) ? idx : (idx % pc.dim);
+        float g = ((pc.flags & 1u) != 0u) ? (1.0 + Aux[pc.off0 + i]) : 1.0;
+        Out[pc.out_off + idx] = fma(Y[pc.y_off + idx], g, X[pc.x_off + idx]);
+        return;
+    }
+
+    // mode 3: adapter_gate_mul — Out = X * Aux[off0+i]
+    // Dispatch: ((B*dim + 255) / 256, 1, 1) x 256 (safe when Out == X)
+    if (pc.mode == 3u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.B * pc.dim;
+        if (idx >= total) return;
+        uint i = (pc.B == 1u) ? idx : (idx % pc.dim);
+        Out[pc.out_off + idx] = X[pc.x_off + idx] * Aux[pc.off0 + i];
+        return;
+    }
+
+    // mode 4: bias_act — Out = act(X + ((flags&1) ? misc[off0+i] : 0))
+    // Dispatch: ((B*dim + 255) / 256, 1, 1) x 256 (safe when Out == X)
+    if (pc.mode == 4u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.B * pc.dim;
+        if (idx >= total) return;
+        uint i = (pc.B == 1u) ? idx : (idx % pc.dim);
+        float v = X[pc.x_off + idx] + (((pc.flags & 1u) != 0u) ? misc[pc.off0 + i] : 0.0);
+        Out[pc.out_off + idx] = apply_act(v, (pc.flags >> 1u) & 3u);
+        return;
+    }
+
+    // mode 5: exit_blend — su = Aux[off0+idx] + ((flags&2) ? misc[norm_off+i] : 0),
+    //         beta = sigmoid(su)*softplus(misc[off2+i]),
+    //         ns = X + beta*(Y - X), g = Aux[off1+i] + ((flags&1)?1:0), Out = X + (ns - X)*g
+    // Dispatch: ((B*dim + 255) / 256, 1, 1) x 256 (safe when Out == X)
+    if (pc.mode == 5u) {
+        uint idx = gl_GlobalInvocationID.x;
+        uint total = pc.B * pc.dim;
+        if (idx >= total) return;
+        uint i = (pc.B == 1u) ? idx : (idx % pc.dim);
+        float x = X[pc.x_off + idx];
+        float y = Y[pc.y_off + idx];
+        float su = Aux[pc.off0 + idx];
+        if ((pc.flags & 2u) != 0u) su += misc[pc.norm_off + i];
+        float beta = safe_sigmoid(su) * safe_softplus(misc[pc.off2 + i]);
+        float ns = fma(beta, y - x, x);
+        float g = Aux[pc.off1 + i] + (((pc.flags & 1u) != 0u) ? 1.0 : 0.0);
+        Out[pc.out_off + idx] = fma(ns - x, g, x);
+        return;
+    }
+
+    // mode 6: bf16_linear — [B, K] x [dim, K]^T -> [B, dim]
+    // Dispatch: (ceil(dim / 4), B, 1) x 256 (uses lanes 0..127 = 4 logical 32-lane warps, 1 row/warp).
+    // pc.off0 is uint32 word offset into W16 (safe up to 16 GiB slab without 32-bit shift overflow).
+    if (pc.mode == 6u) {
+        if (tid >= 128u) return;
+        uint lane = tid & 31u;
+        uint rg   = tid >> 5u; // 0..3
+        uint m    = gl_WorkGroupID.x * 4u + rg;
+        uint b    = gl_WorkGroupID.y;
+        bool valid = (m < pc.dim && b < pc.B);
+
+        float acc = 0.0;
+        if (valid) {
+            uint xb = pc.x_off + b * pc.K;
+            uint row_elem = m * pc.K;
+            uint w_base   = pc.off0 + (row_elem >> 1u);
+            uint row_odd  = row_elem & 1u;
+
+            if (row_odd == 0u && ((pc.K & 1u) == 0u)) {
+                uint K2 = pc.K >> 1u;
+                for (uint p = lane; p < K2; p += 32u) {
+                    uint w = W16[w_base + p];
+                    uint k = p << 1u;
+                    acc = fma(uintBitsToFloat(w << 16u), X[xb + k], acc);
+                    acc = fma(uintBitsToFloat(w & 0xFFFF0000u), X[xb + k + 1u], acc);
+                }
+            } else {
+                for (uint k = lane; k < pc.K; k += 32u) {
+                    acc = fma(load_bf16_elem(w_base, row_odd + k), X[xb + k], acc);
+                }
+            }
+        }
+
+        // All active lanes in the 32-lane logical warp execute red32() (Wave64-safe).
+        float sum = red32(acc);
+        if (valid && lane == 0u) {
+            if ((pc.flags & 1u) != 0u) sum += misc[pc.off1 + m];
+            float val = apply_act(sum, (pc.flags >> 1u) & 3u);
+            if ((pc.flags & 16u) != 0u) val *= Aux[pc.off2 + m];
+            uint oi = pc.out_off + b * pc.dim + m;
+            if ((pc.flags & 8u) != 0u) Out[oi] += val;
+            else Out[oi] = val;
+        }
+        return;
+    }
+
+    // mode 8: fused loop entry (replaces 3 copies + 2 tbar + add + bar + entry_norm!)
+    //   Bindings: Out = b_x_b (in: pre-loop state, out: loop_input or entry_norm_film_mix),
+    //             Y = b_hin, X = b_lin (out: state + h_in), conv_st = b_ssave (out: saved state),
+    //             Aux = b_cond (off0=gamma, off1=beta, off2=input_mix), misc = b_misc (norm_off).
+    //   flags: bit0 = do_film, bit1 = do_mix, bit2 = do_norm (k > 0; when 0, Out = state + h_in).
+    // Dispatch: (B, 1, 1) x 256
+    if (pc.mode == 8u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.B) return;
+
+        uint xb = pc.x_off + b * pc.dim;
+        uint yb = pc.y_off + b * pc.dim;
+        uint ob = pc.out_off + b * pc.dim;
+        bool do_film = (pc.flags & 1u) != 0u;
+        bool do_mix  = (pc.flags & 2u) != 0u;
+        bool do_norm = (pc.flags & 4u) != 0u;
+
+        if (pc.dim == 3072u) {
+            uint i0 = tid * 4u;
+            uint i1 = i0 + 1024u;
+            uint i2 = i0 + 2048u;
+            vec4 s0 = ld4_o(ob + i0), s1 = ld4_o(ob + i1), s2 = ld4_o(ob + i2);
+            vec4 h0 = ld4_y(yb + i0), h1 = ld4_y(yb + i1), h2 = ld4_y(yb + i2);
+            st4_c(ob + i0, s0); st4_c(ob + i1, s1); st4_c(ob + i2, s2);
+            vec4 l0 = s0 + h0, l1 = s1 + h1, l2 = s2 + h2;
+            st4_x(xb + i0, l0); st4_x(xb + i1, l1); st4_x(xb + i2, l2);
+            if (!do_norm) {
+                st4_o(ob + i0, l0); st4_o(ob + i1, l1); st4_o(ob + i2, l2);
+                return;
+            }
+            vec4 w0 = ld4_m(pc.norm_off + i0), w1 = ld4_m(pc.norm_off + i1), w2 = ld4_m(pc.norm_off + i2);
+            float ss = dot(l0, l0) + dot(l1, l1) + dot(l2, l2);
+            float inv_rms = inversesqrt(wg_sum_256(ss) / 3072.0 + pc.eps);
+            vec4 u0 = l0 * inv_rms * w0;
+            vec4 u1 = l1 * inv_rms * w1;
+            vec4 u2 = l2 * inv_rms * w2;
+            if (do_film) {
+                u0 = fma(u0, vec4(1.0) + ld4_a(pc.off0 + i0), ld4_a(pc.off1 + i0));
+                u1 = fma(u1, vec4(1.0) + ld4_a(pc.off0 + i1), ld4_a(pc.off1 + i1));
+                u2 = fma(u2, vec4(1.0) + ld4_a(pc.off0 + i2), ld4_a(pc.off1 + i2));
+            }
+            if (do_mix) {
+                u0 = fma(h0, ld4_a(pc.off2 + i0), u0);
+                u1 = fma(h1, ld4_a(pc.off2 + i1), u1);
+                u2 = fma(h2, ld4_a(pc.off2 + i2), u2);
+            }
+            st4_o(ob + i0, u0); st4_o(ob + i1, u1); st4_o(ob + i2, u2);
+            return;
+        }
+
+        if ((pc.dim & 3u) == 0u && pc.dim <= 4096u) {
+            uint i0 = tid * 4u, i1 = i0 + 1024u, i2 = i0 + 2048u, i3 = i0 + 3072u;
+            bool v0 = (i0 < pc.dim), v1 = (i1 < pc.dim), v2 = (i2 < pc.dim), v3 = (i3 < pc.dim);
+            vec4 l0 = vec4(0.0), l1 = vec4(0.0), l2 = vec4(0.0), l3 = vec4(0.0);
+            vec4 h0 = vec4(0.0), h1 = vec4(0.0), h2 = vec4(0.0), h3 = vec4(0.0);
+            float ss = 0.0;
+            if (v0) { vec4 s0 = ld4_o(ob + i0); h0 = ld4_y(yb + i0); st4_c(ob + i0, s0); l0 = s0 + h0; st4_x(xb + i0, l0); ss += dot(l0, l0); }
+            if (v1) { vec4 s1 = ld4_o(ob + i1); h1 = ld4_y(yb + i1); st4_c(ob + i1, s1); l1 = s1 + h1; st4_x(xb + i1, l1); ss += dot(l1, l1); }
+            if (v2) { vec4 s2 = ld4_o(ob + i2); h2 = ld4_y(yb + i2); st4_c(ob + i2, s2); l2 = s2 + h2; st4_x(xb + i2, l2); ss += dot(l2, l2); }
+            if (v3) { vec4 s3 = ld4_o(ob + i3); h3 = ld4_y(yb + i3); st4_c(ob + i3, s3); l3 = s3 + h3; st4_x(xb + i3, l3); ss += dot(l3, l3); }
+            if (!do_norm) {
+                if (v0) st4_o(ob + i0, l0);
+                if (v1) st4_o(ob + i1, l1);
+                if (v2) st4_o(ob + i2, l2);
+                if (v3) st4_o(ob + i3, l3);
+                return;
+            }
+            float inv_rms = inversesqrt(wg_sum_256(ss) / float(pc.dim) + pc.eps);
+            if (v0) {
+                vec4 u0 = l0 * inv_rms * ld4_m(pc.norm_off + i0);
+                if (do_film) u0 = fma(u0, vec4(1.0) + ld4_a(pc.off0 + i0), ld4_a(pc.off1 + i0));
+                if (do_mix)  u0 = fma(h0, ld4_a(pc.off2 + i0), u0);
+                st4_o(ob + i0, u0);
+            }
+            if (v1) {
+                vec4 u1 = l1 * inv_rms * ld4_m(pc.norm_off + i1);
+                if (do_film) u1 = fma(u1, vec4(1.0) + ld4_a(pc.off0 + i1), ld4_a(pc.off1 + i1));
+                if (do_mix)  u1 = fma(h1, ld4_a(pc.off2 + i1), u1);
+                st4_o(ob + i1, u1);
+            }
+            if (v2) {
+                vec4 u2 = l2 * inv_rms * ld4_m(pc.norm_off + i2);
+                if (do_film) u2 = fma(u2, vec4(1.0) + ld4_a(pc.off0 + i2), ld4_a(pc.off1 + i2));
+                if (do_mix)  u2 = fma(h2, ld4_a(pc.off2 + i2), u2);
+                st4_o(ob + i2, u2);
+            }
+            if (v3) {
+                vec4 u3 = l3 * inv_rms * ld4_m(pc.norm_off + i3);
+                if (do_film) u3 = fma(u3, vec4(1.0) + ld4_a(pc.off0 + i3), ld4_a(pc.off1 + i3));
+                if (do_mix)  u3 = fma(h3, ld4_a(pc.off2 + i3), u3);
+                st4_o(ob + i3, u3);
+            }
+            return;
+        }
+
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float sv = Out[ob + i];
+            float hv = Y[yb + i];
+            conv_st[ob + i] = sv;
+            float lv = sv + hv;
+            X[xb + i] = lv;
+            if (!do_norm) Out[ob + i] = lv;
+            else ss = fma(lv, lv, ss);
+        }
+        if (!do_norm) return;
+        float inv_rms = inversesqrt(wg_sum_256(ss) / float(pc.dim) + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 256u) {
+            float u = X[xb + i] * inv_rms * misc[pc.norm_off + i];
+            if (do_film) u = fma(u, 1.0 + Aux[pc.off0 + i], Aux[pc.off1 + i]);
+            if (do_mix)  u = fma(Y[yb + i], Aux[pc.off2 + i], u);
+            Out[ob + i] = u;
+        }
+        return;
+    }
+
+    // mode 9: fused quantized S8/S4 GEMV (B==1) + optional adapter_gate_mul (2 rows/WG -> 128 WGs for M=256!)
+    //   All 256 threads cooperate on (m0, m1) sharing X loads in registers (1 pass for S8 K<=4096, zero inner-loop branches!).
+    //   Bindings: X = input [K], W16 = quantized slab (off0=off_q>>2, off1=off_s>>2), Aux = b_cond (off2=agate_off), Out = [M]
+    //   flags: bit0 = 0 (S8: 16 weights/uvec4, 1 FP16 scale/32) | 1 (S4: 32 weights/uvec4, 1 FP16 scale/128)
+    //          bit1 = apply_agate (Out[m] *= Aux[off2 + m])
+    // Dispatch: ((M + 1) / 2, 1, 1) x 256 (Wave16/Wave32/Wave64 safe)
+    if (pc.mode == 9u) {
+        uint m0 = gl_WorkGroupID.x * 2u;
+        uint m1 = m0 + 1u;
+        bool full_pair = (m1 < pc.dim);
+        bool ok0 = (m0 < pc.dim);
+        float acc0 = 0.0, acc1 = 0.0;
+
+        if ((pc.flags & 1u) == 0u) {
+            // Planar S8 (int8[M, K] + FP16 scale / 32 weights)
+            uint num_g16 = pc.K >> 4u;
+            uint num_sw  = ((pc.K >> 5u) + 1u) >> 1u;
+            uint stride_q = num_g16 << 2u;
+            uint qb0 = pc.off0 + m0 * stride_q;
+            uint sb0 = pc.off1 + m0 * num_sw;
+            if (full_pair) {
+                uint qb1 = qb0 + stride_q;
+                uint sb1 = sb0 + num_sw;
+                for (uint g = tid; g < num_g16; g += 256u) {
+                    uvec4 q0 = ld4_w(qb0 + (g << 2u));
+                    uvec4 q1 = ld4_w(qb1 + (g << 2u));
+                    uint sw0 = W16[sb0 + (g >> 2u)];
+                    uint sw1 = W16[sb1 + (g >> 2u)];
+                    uint xb  = pc.x_off + (g << 4u);
+                    vec4 x0  = ld4_x(xb + 0u), x1 = ld4_x(xb + 4u);
+                    vec4 x2  = ld4_x(xb + 8u), x3 = ld4_x(xb + 12u);
+                    bool s_hi = (g & 2u) != 0u;
+                    vec2 sp0 = unpackHalf2x16(sw0);
+                    vec2 sp1 = unpackHalf2x16(sw1);
+                    acc0 = fma(dot16_i8(q0, x0, x1, x2, x3), s_hi ? sp0.y : sp0.x, acc0);
+                    acc1 = fma(dot16_i8(q1, x0, x1, x2, x3), s_hi ? sp1.y : sp1.x, acc1);
+                }
+            } else if (ok0) {
+                for (uint g = tid; g < num_g16; g += 256u) {
+                    uvec4 q0 = ld4_w(qb0 + (g << 2u));
+                    uint xb  = pc.x_off + (g << 4u);
+                    vec4 x0  = ld4_x(xb + 0u), x1 = ld4_x(xb + 4u);
+                    vec4 x2  = ld4_x(xb + 8u), x3 = ld4_x(xb + 12u);
+                    vec2 sp0 = unpackHalf2x16(W16[sb0 + (g >> 2u)]);
+                    acc0 = fma(dot16_i8(q0, x0, x1, x2, x3), ((g & 2u) != 0u) ? sp0.y : sp0.x, acc0);
+                }
+            }
+        } else {
+            // Planar S4 (uint4[M, K] + FP16 scale / 128 weights, MAGIC=0x64006400u hoisted bias)
+            uint num_g32 = pc.K >> 5u;
+            uint num_sw  = ((pc.K >> 7u) + 1u) >> 1u;
+            uint stride_q = num_g32 << 2u;
+            uint qb0 = pc.off0 + m0 * stride_q;
+            uint sb0 = pc.off1 + m0 * num_sw;
+            if (full_pair) {
+                uint qb1 = qb0 + stride_q;
+                uint sb1 = sb0 + num_sw;
+                for (uint g = tid; g < num_g32; g += 256u) {
+                    uvec4 q0 = ld4_w(qb0 + (g << 2u));
+                    uvec4 q1 = ld4_w(qb1 + (g << 2u));
+                    uint sw0 = W16[sb0 + (g >> 3u)];
+                    uint sw1 = W16[sb1 + (g >> 3u)];
+                    uint xb  = pc.x_off + (g << 5u);
+                    vec4 x0  = ld4_x(xb +  0u), x1 = ld4_x(xb +  4u);
+                    vec4 x2  = ld4_x(xb +  8u), x3 = ld4_x(xb + 12u);
+                    vec4 xsA = (x0 + x1) + (x2 + x3);
+                    float d0 = dot8_s4_raw(q0.x, x0, x1) + dot8_s4_raw(q0.y, x2, x3);
+                    float d1 = dot8_s4_raw(q1.x, x0, x1) + dot8_s4_raw(q1.y, x2, x3);
+                    vec4 x4  = ld4_x(xb + 16u), x5 = ld4_x(xb + 20u);
+                    vec4 x6  = ld4_x(xb + 24u), x7 = ld4_x(xb + 28u);
+                    vec4 xs4 = xsA + (x4 + x5) + (x6 + x7);
+                    float xbias = -1032.0 * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
+                    d0 += dot8_s4_raw(q0.z, x4, x5) + dot8_s4_raw(q0.w, x6, x7) + xbias;
+                    d1 += dot8_s4_raw(q1.z, x4, x5) + dot8_s4_raw(q1.w, x6, x7) + xbias;
+                    bool s_hi = (g & 4u) != 0u;
+                    vec2 sp0 = unpackHalf2x16(sw0);
+                    vec2 sp1 = unpackHalf2x16(sw1);
+                    acc0 = fma(d0, s_hi ? sp0.y : sp0.x, acc0);
+                    acc1 = fma(d1, s_hi ? sp1.y : sp1.x, acc1);
+                }
+            } else if (ok0) {
+                for (uint g = tid; g < num_g32; g += 256u) {
+                    uvec4 q0 = ld4_w(qb0 + (g << 2u));
+                    uint xb  = pc.x_off + (g << 5u);
+                    vec4 x0  = ld4_x(xb +  0u), x1 = ld4_x(xb +  4u);
+                    vec4 x2  = ld4_x(xb +  8u), x3 = ld4_x(xb + 12u);
+                    vec4 xsA = (x0 + x1) + (x2 + x3);
+                    float d0 = dot8_s4_raw(q0.x, x0, x1) + dot8_s4_raw(q0.y, x2, x3);
+                    vec4 x4  = ld4_x(xb + 16u), x5 = ld4_x(xb + 20u);
+                    vec4 x6  = ld4_x(xb + 24u), x7 = ld4_x(xb + 28u);
+                    vec4 xs4 = xsA + (x4 + x5) + (x6 + x7);
+                    float xbias = -1032.0 * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
+                    d0 += dot8_s4_raw(q0.z, x4, x5) + dot8_s4_raw(q0.w, x6, x7) + xbias;
+                    vec2 sp0 = unpackHalf2x16(W16[sb0 + (g >> 3u)]);
+                    acc0 = fma(d0, ((g & 4u) != 0u) ? sp0.y : sp0.x, acc0);
+                }
+            }
+        }
+
+        float sg0 = subgroupAdd(acc0);
+        float sg1 = subgroupAdd(acc1);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_red[gl_SubgroupID]       = sg0;
+            s_red[16u + gl_SubgroupID] = sg1;
+        }
+        barrier();
+        if (tid == 0u) {
+            float sum0 = 0.0, sum1 = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                sum0 += s_red[s];
+                sum1 += s_red[16u + s];
+            }
+            if ((pc.flags & 2u) != 0u) {
+                if (ok0)       sum0 *= Aux[pc.off2 + m0];
+                if (full_pair) sum1 *= Aux[pc.off2 + m1];
+            }
+            if (ok0)       Out[pc.out_off + m0] = sum0;
+            if (full_pair) Out[pc.out_off + m1] = sum1;
+        }
+        return;
+    }
+}

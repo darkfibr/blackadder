@@ -1,6 +1,7 @@
 // adaptive_recycle.inc — Prompt probing, online neuron/expert promotion, NLL eval, and state reset
     // Evaluate exact BF16 LM-head log-prob of target_tok & greedy top-1 at position pos (for scientific PPL/KL ablations!)
     std::pair<float, int> eval_step_nll(int tok_id, int pos, int target_tok) {
+        if (model.cfg.is_dory2) return dory2_eval_step_nll(tok_id, pos, target_tok);
         // [v1.2-mtp] Suppress blk.40 catch-up during skip_lm so b_hc_x stays at exact trunk layer-(L-1) state
         const bool prev_mtp_v = mtp_in_verify;
         mtp_in_verify = true;
@@ -323,9 +324,9 @@
             kv_high_water = 0;
         }
         for (auto& v : stp_trace) std::fill(v.begin(), v.end(), 0.0f);
-        if (model.cfg.has_deltanet || model.cfg.has_mamba2 || model.cfg.has_ple || model.cfg.has_sparse_indexer) {
+        if (model.cfg.has_deltanet || model.cfg.has_mamba2 || model.cfg.has_gdp || model.cfg.has_ple || model.cfg.has_sparse_indexer) {
             begin_cmd();
-            if (model.cfg.has_deltanet || model.cfg.has_mamba2) {
+            if (model.cfg.has_deltanet || model.cfg.has_mamba2 || model.cfg.has_gdp) {
                 vkCmdFillBuffer(cmd, b_state.buf, 0, b_state.size, 0);
                 vkCmdFillBuffer(cmd, b_conv.buf,  0, b_conv.size,  0);
             }

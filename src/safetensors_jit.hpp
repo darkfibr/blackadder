@@ -566,6 +566,83 @@ struct JitPackedModel {
     };
     MtpWeights mtp;
 
+    // [v2.4-dory2 / v2.5-dory2-moe] Lossless BF16/F32 + multi-slab S8/S4 looped GDP + ReLU^2 Sparse MoE
+    struct Bf16Mat {
+        uint64_t off_u32 = 0; // uint32 word offset into bf16_slabs[slab_id] (byte_off >> 2)
+        int slab_id = -1;
+        int M = 0, K = 0;
+        bool valid() const noexcept { return slab_id >= 0 && M > 0 && K > 0; }
+    };
+    struct DoryLinear {
+        Bf16Mat bf16;
+        S4Matrix q; // optional S8/S4 quantized weight when OROCHI_DORY_QUANT=s8|s4|s8_s4|s8_s4_sh4
+        uint32_t bias_off = 0xFFFFFFFFu;
+        int M = 0, K = 0;
+        bool has_bias() const noexcept { return bias_off != 0xFFFFFFFFu; }
+    };
+    struct DoryLayer {
+        char kind = 0; // 'M'=GDP, '-'=ReLU^2 MLP, 'E'=ReLU^2 Sparse MoE, '*'=NoPE GQA Attn
+        uint32_t attn_norm_off = 0;
+        // Per-layer loop conditioning (present on ALL physical layers p >= dory_n_input: 14..51!)
+        bool has_cond = false;
+        DoryLinear c_gamma, c_beta, c_gate, c_adapter_gate;
+        Bf16Mat adapter_down_bf16, adapter_up_bf16;
+        S4Matrix adapter_down_q, adapter_up_q;
+        // Dense MLP ('-')
+        Bf16Mat ffn_up_bf16, ffn_down_bf16;
+        S4Matrix ffn_up_q, ffn_down_q;
+        // Sparse ReLU^2 MoE ('E'): Shared expert + E routed experts + FP32 router
+        bool is_moe = false;
+        bool has_shared_expert = false;
+        bool has_router_bias = false;
+        uint32_t router_off = 0;                 // float offset in misc_f32: [E, H] row-major
+        uint32_t router_bias_off = 0xFFFFFFFFu;  // float offset in misc_f32: [E]
+        Bf16Mat shexp_up_bf16, shexp_down_bf16;
+        S4Matrix shexp_up_q, shexp_down_q;
+        std::vector<Bf16Mat> exp_up_bf16, exp_down_bf16; // [E] when moe_exp_fmt == 0 (BF16)
+        int exp_slab_id = -1;        // slab index in DoryWeights::q_slabs when moe_exp_fmt != 0
+        uint64_t exp_base_off = 0;   // byte offset of expert 0 inside q_slabs[exp_slab_id]
+        uint8_t exp_fmt = FMT_S4;    // FMT_S4 or FMT_S8
+        // Attention ('*')
+        Bf16Mat wq_bf16, wk_bf16, wv_bf16, wo_bf16;
+        S4Matrix wq_q, wk_q, wv_q, wo_q;
+        // GDP ('M')
+        Bf16Mat gq_bf16, gk_bf16, gv_bf16, gz_bf16, ga_bf16, gb_bf16, gout_bf16;
+        S4Matrix gq_q, gk_q, gv_q, gz_q, ga_q, gb_q, gout_q;
+        uint32_t ssm_a_off = 0, dt_bias_off = 0, conv1d_off = 0, ssm_norm_off = 0;
+    };
+    struct DoryWeights {
+        bool present = false;
+        bool bf16_mode = true;         // true iff trunk_fmt == 0 (BF16)
+        uint8_t trunk_fmt = 0;         // 0=BF16, 1=S8, 2=S4
+        uint8_t shexp_fmt = 0;         // 0=BF16, 1=S8, 2=S4 (for 'E' shared experts; defaults to trunk_fmt)
+        uint8_t moe_exp_fmt = 0;       // 0=BF16, 1=S8, 2=S4 (for 'E' routed experts)
+        bool ssm_a_precomputed = true; // true for GGUF (-exp(A_log)), false for raw A_log
+        std::vector<ByteSlab> bf16_slabs; // each <= max_slab_bytes (~3.8 GiB)
+        std::vector<ByteSlab> q_slabs;    // multi-slab S8/S4 storage (each <= max_slab_bytes)
+        std::vector<uint8_t>  q_slab_fmt; // FMT_S8 or FMT_S4 per q_slab
+        // Fixed per-expert packed layout inside q_slabs when moe_exp_fmt != 0 (matches mtp_moe_allgpu.comp!)
+        uint64_t exp_one_bytes = 0;
+        uint64_t exp_off_uq = 0, exp_off_us = 0, exp_off_dq = 0, exp_off_ds = 0;
+        Bf16Mat lm_head_bf16;
+        S4Matrix lm_head_q;
+        // Global conditioning & recurrent entry/exit parameters (F32/BF16 read into host F32 copies too for <2ms cond precompute!)
+        std::vector<float> cond_up_w, cond_up_b, cond_down_w, cond_down_b;
+        std::vector<float> entry_gamma_w, entry_gamma_b, entry_beta_w, entry_beta_b;
+        std::vector<float> exit_gate_w, exit_gate_b, input_mix_w, input_mix_b;
+        DoryLinear state_update;
+        uint32_t entry_norm_off = 0;
+        uint32_t state_alpha_off = 0;
+        // Host FP32 copies of per-layer tiny conditioning projections (c_gamma/c_beta/c_gate/c_adapter_gate)
+        // [n_phys] -> allows exact <2ms CPU precomputation of ALL K loop conditioning vectors!
+        struct CondHost {
+            std::vector<float> gamma_w, gamma_b, beta_w, beta_b, gate_w, gate_b, agate_w, agate_b;
+        };
+        std::vector<CondHost> cond_host;
+        std::vector<DoryLayer> layers;
+    };
+    DoryWeights dory;
+
     const uint16_t* lm_bf16_ptr() const {
         return lm_bf16.empty() ? embed_bf16.data() : lm_bf16.data();
     }

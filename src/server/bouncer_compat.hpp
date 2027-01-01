@@ -257,6 +257,10 @@ struct CompatCliOptions {
     bool no_mtp = false;
     bool ngram_spec = false;
 
+    bool has_kv_vault = false;
+    bool kv_vault = false;
+    int kv_vram_window = 0;
+
     bool no_mmproj = false;
     bool no_mmproj_offload = false;
     int image_min_tokens = 0;
@@ -369,6 +373,27 @@ inline bool parse_bouncer_cli_flag(int argc, const char* const* argv, int& idx, 
     }
     if (flag == "--spec-type" && take_val(val)) { opt.spec_type = val; opt.compat_accepted++; return true; }
     if (flag == "--spec-draft-model" && take_val(val)) { opt.spec_draft_model = val; opt.compat_accepted++; return true; }
+
+    // KV-Vault tiered VRAM window controls
+    if (flag == "--kv-vault") {
+        opt.has_kv_vault = true;
+        if (has_inline) {
+            std::string lv = to_lower_copy(inline_val);
+            opt.kv_vault = (lv != "0" && lv != "off" && lv != "false" && lv != "no");
+        } else {
+            opt.kv_vault = true;
+        }
+        return true;
+    }
+    if (flag == "--no-kv-vault") {
+        opt.has_kv_vault = true;
+        opt.kv_vault = false;
+        return true;
+    }
+    if ((flag == "--kv-vram-window" || flag == "--kv-hot-limit") && take_val(val)) {
+        opt.kv_vram_window = std::max(1024, std::atoi(val.c_str()));
+        return true;
+    }
 
     // Sampling defaults
     if (flag == "--temp" && take_val(val)) { opt.temp = std::strtof(val.c_str(), nullptr); opt.has_temp = true; return true; }

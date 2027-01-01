@@ -2,8 +2,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// OROCHI Pure Vulkan 1.2 — 128-bit Coalesced 4-Row/Warp Hoisted-Bias 4-bit S4 GEMV (0% CUDA, Model-Agnostic)
+// OROCHI Pure Vulkan 1.2 — 128-bit Coalesced 4-Row/Warp Hoisted-Bias 4-bit S4 GEMV [v2.8-turbo]
 // 8 rows/WG (2 warps x 4 rows/warp): halves x_v4 L1/L2 traffic & eliminates 32 inner-loop FADD bias ops per uvec4!
+// [v2.8-perf] Branch-free full-quad (row0+3 < M) fast path eliminates inner-loop s_cbranch + descriptor reloads,
+// widens phase rotation to num_groups % 32 == 0 (covers K=3072/5120/7168/14336), and adds fused add_mode=2 (ReLU^2).
 // Requires Wave32 + REQUIRE_FULL_SUBGROUPS_BIT
 layout(local_size_x = 64) in;
 
@@ -19,7 +21,7 @@ layout(push_constant) uniform PC {
     uint y_off_f32;  // float offset in y_out
     uint M;
     uint K;          // multiple of 32
-    uint add_mode;   // 0 = store, 1 = add
+    uint add_mode;   // 0 = store, 1 = add, 2 = store relu2(v)
     float scale_out;
 } pc;
 
@@ -33,12 +35,20 @@ float dot8_raw(uint w, vec4 x0, vec4 x1) {
            fma(c.x, x1.x, fma(c.y, x1.y, fma(d.x, x1.z, d.y * x1.w)))))));
 }
 
+void write_out(uint idx, float v) {
+    if (pc.add_mode == 0u) {
+        y_out[idx] = v;
+    } else if (pc.add_mode == 1u) {
+        y_out[idx] += v;
+    } else {
+        float r = max(v, 0.0);
+        y_out[idx] = r * r;
+    }
+}
+
 void main() {
     uint lane = gl_SubgroupInvocationID;
     uint row0 = (gl_WorkGroupID.x * 2u + gl_SubgroupID) * 4u;
-    uint row1 = row0 + 1u;
-    uint row2 = row0 + 2u;
-    uint row3 = row0 + 3u;
 
     uint num_groups = pc.K >> 5;
     uint num_sw     = ((pc.K >> 7) + 1u) >> 1;
@@ -49,21 +59,75 @@ void main() {
     uint qb3 = qb2 + num_groups; uint sb3 = sb2 + num_sw;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-    bool ok0 = (row0 < pc.M), ok1 = (row1 < pc.M), ok2 = (row2 < pc.M), ok3 = (row3 < pc.M);
 
-    // K % 2048 == 0 (num_groups % 64 == 0, e.g. 2048/4096/6144/8192/12288/16384) hits RDNA2 L2/DRAM set-conflict cliffs.
-    // WG-uniform 32-group (512B) phase rotation keeps all warps in a WG sharing the exact same x_v4 chunk in L0
-    // while spreading WGs across DRAM channels/L2 sets (100% coalesced & bijective, single upfront x0..x7 burst!).
-    bool is_p64 = (num_groups >= 64u) && ((num_groups & 63u) == 0u);
+    // K % 1024 == 0 && K >= 2048 (num_groups >= 64 && num_groups % 32 == 0, e.g. 2048/3072/4096/5120/7168/8192/12288/14336/16384):
+    // WG-uniform 32-group (512 B) phase rotation keeps all warps in a WG sharing the same x_v4 chunk in L0
+    // while spreading WGs across DRAM channels/L2 sets (100% coalesced & bijective, single upfront 4-row burst).
+    bool is_p32 = (num_groups >= 64u) && ((num_groups & 31u) == 0u);
     uint mask_w = (num_groups >= 512u) ? 15u : ((num_groups >= 256u) ? 7u : ((num_groups >= 128u) ? 3u : 1u));
-    uint p_off  = is_p64 ? ((gl_WorkGroupID.x & mask_w) * 32u) : 0u;
+    uint p_off  = is_p32 ? ((gl_WorkGroupID.x & mask_w) * 32u) : 0u;
 
+    if (row0 + 3u < pc.M) {
+        for (uint g0 = lane; g0 < num_groups; g0 += 32u) {
+            uint g = g0 + p_off;
+            if (is_p32 && g >= num_groups) g -= num_groups;
+            uint xb = pc.x_off_v4 + (g << 3);
+            uint s_w  = g >> 3u;
+            bool s_hi = (g & 4u) != 0u;
+
+            // Issue all 4 weight & scale loads + all 8 x_v4 loads upfront with zero inner-loop branches.
+            uvec4 q0 = w_u4[qb0 + g];
+            uvec4 q1 = w_u4[qb1 + g];
+            uvec4 q2 = w_u4[qb2 + g];
+            uvec4 q3 = w_u4[qb3 + g];
+            uint sw0 = w_s16[sb0 + s_w];
+            uint sw1 = w_s16[sb1 + s_w];
+            uint sw2 = w_s16[sb2 + s_w];
+            uint sw3 = w_s16[sb3 + s_w];
+
+            vec4 x0 = x_v4[xb + 0u]; vec4 x1 = x_v4[xb + 1u];
+            vec4 x2 = x_v4[xb + 2u]; vec4 x3 = x_v4[xb + 3u];
+            vec4 x4 = x_v4[xb + 4u]; vec4 x5 = x_v4[xb + 5u];
+            vec4 x6 = x_v4[xb + 6u]; vec4 x7 = x_v4[xb + 7u];
+            vec4 xs4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            float xbias = -1032.0 * ((xs4.x + xs4.y) + (xs4.z + xs4.w));
+
+            vec2 sp0 = unpackHalf2x16(sw0);
+            acc0 = fma(dot8_raw(q0.x, x0, x1) + dot8_raw(q0.y, x2, x3)
+                     + dot8_raw(q0.z, x4, x5) + dot8_raw(q0.w, x6, x7) + xbias, s_hi ? sp0.y : sp0.x, acc0);
+            vec2 sp1 = unpackHalf2x16(sw1);
+            acc1 = fma(dot8_raw(q1.x, x0, x1) + dot8_raw(q1.y, x2, x3)
+                     + dot8_raw(q1.z, x4, x5) + dot8_raw(q1.w, x6, x7) + xbias, s_hi ? sp1.y : sp1.x, acc1);
+            vec2 sp2 = unpackHalf2x16(sw2);
+            acc2 = fma(dot8_raw(q2.x, x0, x1) + dot8_raw(q2.y, x2, x3)
+                     + dot8_raw(q2.z, x4, x5) + dot8_raw(q2.w, x6, x7) + xbias, s_hi ? sp2.y : sp2.x, acc2);
+            vec2 sp3 = unpackHalf2x16(sw3);
+            acc3 = fma(dot8_raw(q3.x, x0, x1) + dot8_raw(q3.y, x2, x3)
+                     + dot8_raw(q3.z, x4, x5) + dot8_raw(q3.w, x6, x7) + xbias, s_hi ? sp3.y : sp3.x, acc3);
+        }
+
+        acc0 = subgroupAdd(acc0) * pc.scale_out;
+        acc1 = subgroupAdd(acc1) * pc.scale_out;
+        acc2 = subgroupAdd(acc2) * pc.scale_out;
+        acc3 = subgroupAdd(acc3) * pc.scale_out;
+        if (lane == 0u) {
+            write_out(pc.y_off_f32 + row0 + 0u, acc0);
+            write_out(pc.y_off_f32 + row0 + 1u, acc1);
+            write_out(pc.y_off_f32 + row0 + 2u, acc2);
+            write_out(pc.y_off_f32 + row0 + 3u, acc3);
+        }
+        return;
+    }
+
+    // Tail warp when M is not a multiple of 4 (at most rows row0..row0+2 can be in-bounds)
+    bool ok0 = (row0 < pc.M);
+    bool ok1 = (row0 + 1u < pc.M);
+    bool ok2 = (row0 + 2u < pc.M);
     for (uint g0 = lane; g0 < num_groups; g0 += 32u) {
         uint g = g0 + p_off;
-        if (is_p64 && g >= num_groups) g -= num_groups;
+        if (is_p32 && g >= num_groups) g -= num_groups;
         uint xb = pc.x_off_v4 + (g << 3);
 
-        // Issue all 8 x_v4 loads + all 4 weight & scale loads upfront in one parallel memory burst!
         vec4 x0 = x_v4[xb + 0u]; vec4 x1 = x_v4[xb + 1u];
         vec4 x2 = x_v4[xb + 2u]; vec4 x3 = x_v4[xb + 3u];
         vec4 x4 = x_v4[xb + 4u]; vec4 x5 = x_v4[xb + 5u];
@@ -74,49 +138,35 @@ void main() {
         uint s_w  = g >> 3u;
         bool s_hi = (g & 4u) != 0u;
 
-        uvec4 q0 = ok0 ? w_u4[qb0 + g] : uvec4(0u);
-        uvec4 q1 = ok1 ? w_u4[qb1 + g] : uvec4(0u);
-        uvec4 q2 = ok2 ? w_u4[qb2 + g] : uvec4(0u);
-        uvec4 q3 = ok3 ? w_u4[qb3 + g] : uvec4(0u);
-        uint sw0 = ok0 ? w_s16[sb0 + s_w] : 0u;
-        uint sw1 = ok1 ? w_s16[sb1 + s_w] : 0u;
-        uint sw2 = ok2 ? w_s16[sb2 + s_w] : 0u;
-        uint sw3 = ok3 ? w_s16[sb3 + s_w] : 0u;
-
         if (ok0) {
+            uvec4 q0 = w_u4[qb0 + g];
             float d0 = dot8_raw(q0.x, x0, x1) + dot8_raw(q0.y, x2, x3)
                      + dot8_raw(q0.z, x4, x5) + dot8_raw(q0.w, x6, x7) + xbias;
-            vec2 sp0 = unpackHalf2x16(sw0);
+            vec2 sp0 = unpackHalf2x16(w_s16[sb0 + s_w]);
             acc0 = fma(d0, s_hi ? sp0.y : sp0.x, acc0);
         }
         if (ok1) {
+            uvec4 q1 = w_u4[qb1 + g];
             float d1 = dot8_raw(q1.x, x0, x1) + dot8_raw(q1.y, x2, x3)
                      + dot8_raw(q1.z, x4, x5) + dot8_raw(q1.w, x6, x7) + xbias;
-            vec2 sp1 = unpackHalf2x16(sw1);
+            vec2 sp1 = unpackHalf2x16(w_s16[sb1 + s_w]);
             acc1 = fma(d1, s_hi ? sp1.y : sp1.x, acc1);
         }
         if (ok2) {
+            uvec4 q2 = w_u4[qb2 + g];
             float d2 = dot8_raw(q2.x, x0, x1) + dot8_raw(q2.y, x2, x3)
                      + dot8_raw(q2.z, x4, x5) + dot8_raw(q2.w, x6, x7) + xbias;
-            vec2 sp2 = unpackHalf2x16(sw2);
+            vec2 sp2 = unpackHalf2x16(w_s16[sb2 + s_w]);
             acc2 = fma(d2, s_hi ? sp2.y : sp2.x, acc2);
-        }
-        if (ok3) {
-            float d3 = dot8_raw(q3.x, x0, x1) + dot8_raw(q3.y, x2, x3)
-                     + dot8_raw(q3.z, x4, x5) + dot8_raw(q3.w, x6, x7) + xbias;
-            vec2 sp3 = unpackHalf2x16(sw3);
-            acc3 = fma(d3, s_hi ? sp3.y : sp3.x, acc3);
         }
     }
 
     acc0 = subgroupAdd(acc0) * pc.scale_out;
     acc1 = subgroupAdd(acc1) * pc.scale_out;
     acc2 = subgroupAdd(acc2) * pc.scale_out;
-    acc3 = subgroupAdd(acc3) * pc.scale_out;
     if (lane == 0u) {
-        if (ok0) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row0] += acc0; else y_out[pc.y_off_f32 + row0] = acc0; }
-        if (ok1) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row1] += acc1; else y_out[pc.y_off_f32 + row1] = acc1; }
-        if (ok2) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row2] += acc2; else y_out[pc.y_off_f32 + row2] = acc2; }
-        if (ok3) { if (pc.add_mode != 0u) y_out[pc.y_off_f32 + row3] += acc3; else y_out[pc.y_off_f32 + row3] = acc3; }
+        if (ok0) write_out(pc.y_off_f32 + row0 + 0u, acc0);
+        if (ok1) write_out(pc.y_off_f32 + row0 + 1u, acc1);
+        if (ok2) write_out(pc.y_off_f32 + row0 + 2u, acc2);
     }
 }

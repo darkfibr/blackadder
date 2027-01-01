@@ -1,4 +1,109 @@
 // engine_loader.inc — Model loading, VRAM/KV-cache budget planner, and Vulkan pipeline setup
+    // [v2.8] Configure Zero-Stall Autonomous All-GPU Single-Token MoE Decode pipelines
+    // for both Nemotron-H ('E' non-gated ReLU^2 MoE) and standard gated MoE (Qwen4/Qwen3/Qwen3.5/GLM-4.5/Mixtral).
+    // Returns number of MoE layers eligible for zero-sync All-GPU single-token decode (0 -> clean host fallback).
+    int setup_allgpu_moe_step_pipelines(VkBufferUsageFlags S, VkMemoryPropertyFlags DL) {
+        free_pipe(p_router_gpu);
+        for (auto& p : p_nh_moe_gpu) free_pipe(p);
+        p_nh_moe_gpu.clear();
+        free_buf(b_rlog_gpu);
+        free_buf(b_route_gpu);
+
+        allgpu_moe_step_enabled = true;
+        if (const char* e = std::getenv("OROCHI_ALLGPU_MOE_STEP")) {
+            if (std::atoi(e) == 0) allgpu_moe_step_enabled = false;
+        }
+        const auto& C = model.cfg;
+        if (!allgpu_moe_step_enabled || !C.is_moe || C.is_dory2 || !dev) return 0;
+
+        const int H  = C.hidden_size;
+        const int MI = C.moe_intermediate_size;
+        const int NE = C.num_experts;
+        const int TK = C.num_experts_per_tok;
+
+        // Shared hardware / kernel invariants for router_fp32.comp + mtp_moe_allgpu.comp
+        if (!(can_force_wave32 || default_subgroup_size == 32u)) return 0;
+        if (NE <= 0 || NE > 256 || TK <= 0 || TK > 16 || TK > NE) return 0;
+        if (H < 128 || (H % 128) != 0 || MI < 128 || (MI % 128) != 0) return 0;
+        if (!C.is_nemotron_h && (C.moe_non_gated || C.use_gelu)) return 0;
+        if (model.exp_one_bytes == 0ULL || (model.exp_one_bytes & 15ULL) != 0ULL) return 0;
+        if ((model.exp_off_uq & 15ULL) != 0ULL || (model.exp_off_us & 3ULL) != 0ULL ||
+            (model.exp_off_dq & 15ULL) != 0ULL || (model.exp_off_ds & 3ULL) != 0ULL) return 0;
+        if (!C.moe_non_gated && ((model.exp_off_gq & 15ULL) != 0ULL || (model.exp_off_gs & 3ULL) != 0ULL)) return 0;
+
+        // Verify bound activation / misc buffers cover shader access bounds
+        if (!b_misc.buf || !b_xn.buf || !b_eh.buf || !b_sub.buf || !b_x.buf) return 0;
+        if (b_misc.size < (VkDeviceSize)H * 4ULL) return 0;
+        if (b_xn.size   < (VkDeviceSize)H * 4ULL) return 0;
+        if (b_sub.size  < (VkDeviceSize)H * 4ULL) return 0;
+        if (b_x.size    < (VkDeviceSize)H * 4ULL) return 0;
+        if (b_eh.size   < (VkDeviceSize)TK * (VkDeviceSize)MI * 4ULL) return 0;
+
+        const uint64_t all_exp_bytes = (uint64_t)NE * model.exp_one_bytes;
+        const int avail_slabs = std::min(n_s4_slabs, (int)b_slabs.size());
+        const size_t n_slabs_u = (size_t)std::max(0, avail_slabs);
+        std::vector<uint8_t> need_slab(n_slabs_u, 0u);
+        bool need_pcie_slab = false;
+        int eligible_gpu_layers = 0;
+        int eligible_pcie_layers = 0;
+        int total_moe_layers = 0;
+
+        for (int li = 0; li < (int)model.layers.size(); ++li) {
+            const auto& L = model.layers[li];
+            if (C.is_nemotron_h ? !C.is_moe_only_layer(li) : L.is_dense_layer) continue;
+            total_moe_layers++;
+            if (((uint64_t)L.router_off + (uint64_t)NE * (uint64_t)H) * 4ULL > b_misc.size) continue;
+            if (L.has_shared_gate && (((uint64_t)L.sh_gate_off + (uint64_t)H) * 4ULL > b_misc.size)) continue;
+            if (L.has_router_bias && (((uint64_t)L.router_bias_off + (uint64_t)NE) * 4ULL > b_misc.size)) continue;
+            if (!C.is_nemotron_h && L.has_shared_expert && (C.shared_expert_intermediate_size <= 0 || !p_swiglu.pipe)) continue;
+
+            if (L.gpu_hot_experts == NE &&
+                L.gpu_exp_slab >= 0 && L.gpu_exp_slab < avail_slabs &&
+                b_slabs[L.gpu_exp_slab].buf &&
+                (L.gpu_exp_off & 15ULL) == 0ULL &&
+                (L.gpu_exp_off + all_exp_bytes) <= b_slabs[L.gpu_exp_slab].size &&
+                ((L.gpu_exp_off + all_exp_bytes) >> 2) <= 0xFFFFFFFFULL) {
+                need_slab[(size_t)L.gpu_exp_slab] = 1u;
+                eligible_gpu_layers++;
+            } else if (C.is_nemotron_h && L.gpu_hot_experts == 0 && cpu_slab_gpu_active && b_cpu_slab_vk.buf &&
+                       (L.cpu_exp_off & 15ULL) == 0ULL &&
+                       (L.cpu_exp_off + all_exp_bytes) <= b_cpu_slab_vk.size &&
+                       ((L.cpu_exp_off + all_exp_bytes) >> 2) <= 0xFFFFFFFFULL) {
+                need_pcie_slab = true;
+                eligible_pcie_layers++;
+            }
+        }
+
+        const int total_eligible = eligible_gpu_layers + eligible_pcie_layers;
+        if (total_eligible == 0) return 0;
+
+        b_rlog_gpu  = make_buf(((size_t)H + (size_t)std::max(256, NE) + 16ULL) * 4ULL, S, DL);
+        b_route_gpu = make_buf(32ULL * 8ULL, S, DL);
+        p_router_gpu = make_pipe_mem(router_fp32_spv, router_fp32_spv_len, {b_misc, b_xn, b_rlog_gpu}, 16, true);
+        p_nh_moe_gpu.resize(n_slabs_u + (need_pcie_slab ? 1u : 0u));
+        for (int s = 0; s < avail_slabs; ++s) {
+            if (!need_slab[(size_t)s]) continue;
+            const VkBuf& sb = b_slabs[s];
+            p_nh_moe_gpu[(size_t)s] = make_pipe_mem(
+                mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
+                {sb, sb, b_xn, b_rlog_gpu, b_route_gpu, b_eh, b_sub, b_x, b_misc, b_eh},
+                76, true);
+        }
+        if (need_pcie_slab) {
+            p_nh_moe_gpu[n_slabs_u] = make_pipe_mem(
+                mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
+                {b_cpu_slab_vk, b_cpu_slab_vk, b_xn, b_rlog_gpu, b_route_gpu, b_eh, b_sub, b_x, b_misc, b_eh},
+                76, true);
+        }
+        printf("[OROCHI ALLGPU-MOE] Zero-stall 4-wave single-token MoE decode active on %d/%d MoE layers "
+               "(%d VRAM-resident%s, NE=%d TK=%d, eliminates %d host syncs/tok!)\n",
+               total_eligible, total_moe_layers, eligible_gpu_layers,
+               eligible_pcie_layers ? ", +PCIe zero-copy tail" : "",
+               NE, TK, total_eligible * 2);
+        fflush(stdout);
+        return total_eligible;
+    }
+
     bool load_model(const std::string& meta_dir, const std::string& hf_repo, int ctx, int n_threads, bool use_cache = true) {
         pool.init(n_threads);
         if (!probe_gpu(false)) return false;
@@ -57,6 +162,7 @@
         const uint64_t max_slab_b = calc_max_slab_bytes();
         const uint64_t max_ssbo = std::min<uint64_t>(max_slab_b, 3800ULL * 1048576ULL);
         kv_vault.active = false;
+        if (tmp_cfg.is_dory2 && !std::getenv("OROCHI_KV_HOT_LIMIT")) kv_vault.hot_limit = 8192u;
         kv_vault.configure_from_env(max_ctx);
         KvVault::ContextVramInputs cv_in;
         cv_in.total_vram_bytes = total_vram_bytes;
@@ -97,6 +203,10 @@
             ? gguf::jit_load_gguf(meta_dir, weight_budget, n_threads, use_cache, model, max_slab_b, lora_specs, mtp_want)
             : jit_compress_streaming(meta_dir, hf_repo, weight_budget, n_threads, use_cache, model, 75.0, max_slab_b, lora_specs);
         if (!ok) return false;
+        if (model.cfg.is_dory2) {
+            if (!load_dory2_gpu_runtime(S, DL, max_ssbo)) return false;
+            return true;
+        }
         if (!lora_specs.empty()) {
             std::ostringstream ls_os;
             for (size_t i = 0; i < lora_specs.size(); ++i) {
@@ -1138,16 +1248,9 @@
         b_kcache = kv_on_host ? make_host_pinned_buf(kv_sz, S) : make_buf(kv_sz, S, DL);
         b_vcache = kv_on_host ? make_host_pinned_buf(kv_sz, S) : make_buf(kv_sz, S, DL);
         if (kv_vault.active) {
-            kv_vault.init_layers(C, kv_layer_base_u32, kv_layer_max_slots);
+            kv_vault.init_layers(C, kv_layer_base_u32, kv_layer_max_slots, kv_s8_active);
             // Staging buffer sized for full-layer flush_chunk OR single-layer recall_top_k * page_size
-            uint64_t flush_u32 = 0;
-            uint64_t recall_u32 = 0;
-            for (const auto& vl : kv_vault.layers) {
-                flush_u32 += (uint64_t)vl.n_kv * (uint64_t)kv_vault.flush_chunk * (uint64_t)vl.s4_stride;
-                uint64_t r1 = (uint64_t)vl.n_kv * (uint64_t)(kv_vault.recall_top_k * kv_vault.page_size) * (uint64_t)vl.s4_stride;
-                if (r1 > recall_u32) recall_u32 = r1;
-            }
-            uint64_t stg_sz = std::max<uint64_t>(256ULL, std::max(flush_u32, recall_u32) * 4ULL);
+            uint64_t stg_sz = kv_vault.staging_bytes_required();
             kv_vault.b_stg_k = make_host_cached_buf(stg_sz, S);
             kv_vault.b_stg_v = make_host_cached_buf(stg_sz, S);
             kv_vault.b_q_rb  = make_host_cached_buf((VkDeviceSize)q_dim * 4ULL, S);
@@ -1752,25 +1855,8 @@
                     }
                 }
             }
-            // [v2.3-nemotron] Zero-Stall Autonomous All-GPU MoE Decode Pipelines (128/128 VRAM & 0/128 PCIe tail!)
-            if (C.is_nemotron_h && C.num_experts <= 256 && C.num_experts_per_tok <= 16 &&
-                (H % 32 == 0) && (moe_mi % 32 == 0)) {
-                b_rlog_gpu  = make_buf(((size_t)H + (size_t)std::max(256, C.num_experts) + 16ULL) * 4ULL, S, DL);
-                b_route_gpu = make_buf(32ULL * 8ULL, S, DL);
-                p_router_gpu = make_pipe_mem(router_fp32_spv, router_fp32_spv_len, {b_misc, b_xn, b_rlog_gpu}, 16, true);
-                p_nh_moe_gpu.resize((size_t)n_s4_slabs + (cpu_slab_gpu_active ? 1u : 0u));
-                for (int s = 0; s < n_s4_slabs; ++s) {
-                    const VkBuf& sb = b_slabs[s];
-                    p_nh_moe_gpu[s] = make_pipe_mem(mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
-                                                    {sb, sb, b_xn, b_rlog_gpu, b_route_gpu, b_eh, b_sub, b_x, b_misc, b_eh},
-                                                    76, true);
-                }
-                if (cpu_slab_gpu_active) {
-                    p_nh_moe_gpu[n_s4_slabs] = make_pipe_mem(mtp_moe_allgpu_spv, mtp_moe_allgpu_spv_len,
-                                                             {b_cpu_slab_vk, b_cpu_slab_vk, b_xn, b_rlog_gpu, b_route_gpu, b_eh, b_sub, b_x, b_misc, b_eh},
-                                                             76, true);
-                }
-            }
+            // [v2.8] Zero-Stall Autonomous All-GPU MoE Single-Token Decode Pipelines (Nemotron-H + Universal MoE: Qwen4/Qwen3/Qwen3.5/GLM-4.5/Mixtral!)
+            setup_allgpu_moe_step_pipelines(S, DL);
             exp_slot.assign(C.num_hidden_layers, std::vector<int>(C.num_experts, 0));
             exp_hits.assign(C.num_hidden_layers, std::vector<uint32_t>(C.num_experts, 0));
             for (int li = 0; li < C.num_hidden_layers; ++li) {

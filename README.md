@@ -1,10 +1,11 @@
 <div align="center">
   <img src="./assets/blackadder_patch.jpg" alt="BLACKADDER Tactical Patch" width="148" />
 
-  <h1>BLACKADDER v2.3.3</h1>
+  <h1>BLACKADDER v2.8.0</h1>
 
-  <p><strong>The 5.0 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
-  <strong>4 Modalities · 1 Static Binary · 46 Validated SPIR-V Shaders · 19 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
+  <p><strong>The 6.1 MB Zero-ROCm Omnimodal Bare-Metal C++17 + Vulkan 1.2 Engine for AMD RDNA2 / RDNA3 / Mesa RADV</strong><br />
+  <strong>4 Modalities · 1 Static Binary · 52 Validated SPIR-V Shaders · 25 ASan+UBSan Suites · 0% CUDA · 0% ROCm · 0% Python</strong><br />
+  <strong>Native Looped Recurrent MoE &amp; Lossless S8 KV-Vault (<code>v2.8.0</code>):</strong> <strong><code>Dory2-24B-A5.3B</code></strong> (<code>s8_s4_sh4</code>, Gated DeltaProduct + Sparse <code>ReLU&sup2;</code> MoE, dynamic <code>K=1..4</code> depth) at <strong>117.67 / 82.78 / 64.11 / 52.44 tok/s</strong> (<strong>+19–22%</strong> decode &amp; <strong>+32–39%</strong> prefill vs <code>v2.7.2</code>, <strong>409.7 tok/s</strong> all-GPU indirect batched MoE prefill @ 25.7K) · <strong>Lossless S8 (<code>Q8_K32</code>) KV-Vault</strong> cuts <code>256K</code> VRAM KV from <strong>3.19 GiB &rarr; 58.2 MiB</strong> (<strong>-3.13 GiB VRAM</strong>, exact 25.7K needle recall) · Universal 4-wave zero-host-sync All-GPU MoE decode (up to <strong>96 host syncs/tok eliminated</strong>) &amp; <code>v_cvt_f32_ubyte0..3</code> RDNA2/3 GQA turbo (up to <strong>1.27&times;</strong>)<br />
   <strong>Native Mamba-2 Hybrid &amp; 1M Context:</strong> <strong><code>Nemotron-Labs-Cascade-3-30B-A3B</code></strong> (<code>nemotron_h_moe</code>, 23L Mamba-2 SSM + 23L Non-Gated ReLU&sup2; MoE + 6L Pure NoPE GQA) at <strong>148.84 tok/s</strong> (All-S4 + PCIe zero-copy, <strong>+37.2% vs hand-tuned peak <code>llama.cpp</code></strong>) / <strong>108.95 tok/s</strong> (S8-BB) · <strong>64K &amp; 256K needle 100% exact</strong> (`0.11` / `0.42 GiB` KV) · <strong>1M context (`1,048,576`) live @ 78.14 tok/s</strong> (`1.69 GiB` 4-bit KV + `46 MiB` Mamba-2 state in `15.32 GiB` VRAM) · <strong>18/18 Tekken BPE</strong> &amp; native XML <code>tool_calls</code><br />
   <strong>Agent-Ready LLMs &amp; 256K QSA:</strong> Native OpenAI <code>tools</code> / <code>tool_calls</code> (streaming SSE + multi-turn <code>role:"tool"</code> for <strong>Nemotron-Cascade-3</strong>, <strong>Muse Harmony/Atem</strong> &amp; <strong>Qwen3/Qwen4</strong>) · <strong><code>14/14</code> bit-exact GPT-4o BPE</strong> (<code>heretic-q8</code> <strong>15/16</strong> bakeoff) · <code>Qwen4-35B-A3B</code> at <strong>74.5–95.3 tok/s native <code>blk.40</code> MTP</strong> &amp; <strong>256K QSA (`103K` dual-needle exact, `14.83 GiB`)</strong> · <code>Muse-Glimmer-1.5-30B</code> up to <strong>512K exact VRAM KV</strong> / <strong>1M KV-Vault</strong> · <strong>Phoenix Bouncer Drop-In (`199 ms` SIGTERM teardown)</strong><br />
   <strong>Native Vision (<code>--mmproj</code>):</strong> GPU 27L Qwen3-VL/Qwen4 ViT w/ Wave32 Flash-Attention 2 (<strong>1.03 s</strong> for 1,008 HD tokens, exact OCR, OpenAI <code>image_url</code> &amp; XSS-safe Web UI upload)<br />
@@ -15,7 +16,8 @@
     <img src="https://img.shields.io/badge/Vulkan-1.2%20%7C%20Mesa%20RADV-E53935?style=for-the-badge&logo=vulkan&logoColor=white" alt="Vulkan 1.2 Mesa RADV" />
     <img src="https://img.shields.io/badge/C%2B%2B17-0%25%20CUDA%20%7C%200%25%20ROCm%20%7C%200%25%20Python-1B1916?style=for-the-badge" alt="Pure C++17" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-FF6B00?style=for-the-badge" alt="AGPL-3.0" />
-    <a href="./BLACKADDER.md"><img src="https://img.shields.io/badge/Full%20v2.3%20Dossier-Read%20Receipts-215440?style=for-the-badge&logoColor=white" alt="Full v2.3 Dossier" /></a>
+    <a href="./docs/RELEASE_NOTES_v2.8.0.md"><img src="https://img.shields.io/badge/v2.8.0%20Release%20Notes-Read%20Shootout-215440?style=for-the-badge&logoColor=white" alt="v2.8.0 Release Notes" /></a>
+    <a href="./BLACKADDER.md"><img src="https://img.shields.io/badge/Omnimodal%20Dossier-Read%20Receipts-1B3A4B?style=for-the-badge&logoColor=white" alt="Omnimodal Dossier" /></a>
   </p>
 
   <br />
@@ -26,6 +28,31 @@
 
 > **Upstream Attribution & License (`AGPL-3.0`)**
 > **BLACKADDER** is an AMD RDNA2 / RDNA3 / Mesa RADV fork of **[`1picassoai/orochi`](https://github.com/1picassoai/orochi)** (`v0.2.3`, commit `3b83ead5`) by **[@_Vinnj](https://github.com/1picassoai)**. All original engine architecture, 4-bit S4 quantization, Dual-Brain execution, and KV-Vault concepts belong to upstream OROCHI. BLACKADDER preserves the **GNU Affero General Public License v3.0 (`AGPL-3.0`)** — see [`LICENSE`](./LICENSE).
+
+---
+
+## What's New in BLACKADDER v2.8.0 (RDNA2 Vulkan Turbo, Lossless S8 KV-Vault & Native Looped `Dory2-MoE`)
+
+Five bare-metal **Vulkan 1.2 / Mesa RADV ACO** pillars + full native **Looped Recurrent-Depth MoE (`Dory2-24B-A5.3B` & `Dory2.0-4B`)** verified on **AMD Radeon RX 6800 XT (`RADV NAVI21`, 502.3 GB/s GDDR6)** (`0` warnings, `52` validated SPIR-V shaders, `25 / 25` ASan+UBSan suites PASS):
+
+- **Lossless 8-Bit S8 (`Q8_K32`) KV-Vault (`--kv-vault`, `--kv-vram-window`):** Host-RAM lossless S8 KV pages with exact AVX2+F16C (and scalar fallback) Top-K recall into a compact VRAM hot window, loop-safe for `K = 1..4` recurrent models. Cuts `Dory2-24B-A5.3B` `256K` VRAM KV from **`3.19 GiB` → `58.2 MiB` (`-3.13 GiB` VRAM freed: `14.87 → 11.74 GiB`)** while passing exact `25,740`-token NIAH from CPU Vault at **`430.9 tok/s` prefill**.
+- **All-GPU Indirect Batched MoE Prefill (`shaders/dory2_moe_{route,gemm_s4,gemm_s8}.comp`):** 6-wave GPU router + 2-level subgroup exclusive prefix-scan + `vkCmdDispatchIndirect` zero-copy grouped S4/S8 GEMM with fused `ReLU²` — eliminates per-layer host syncs (`OROCHI_DORY_MOE_ALLGPU_BATCH=0|1`), jumping `25,740`-token prefill from **`309.5 → 409.7 tok/s` (`+32.4%`, `-20.3 s`)**.
+- **Bare-Metal RDNA2 ACO Decode Fusion (`shaders/{dory2_loop_ops,gemv_s8_off,gemv_s4_off,router_fp32}.comp`):** Eliminated `153` `vmcnt(0)` stalls via `vec4` loads (`4.24×–5.18×` faster), fused `loop_entry` (`mode 8`: `-12` DMA copies, `-11` barriers) & 128-WG `adapter_down + agate` (`mode 9`: `-110` dispatches/barriers), dropped `gemv_s8_off` to `64` VGPRs (`16` waves/SIMD, `+33%` occupancy), widened `gemv_s4_off` swizzle to `K % 1024 == 0` with fused `ReLU²`, and vectorized `router_fp32` (`2× vec4`, `1.44×–5.15×` faster).
+- **Universal Zero-Host-Sync All-GPU Single-Token MoE Decode (`src/engine/forward_step.inc`):** Wires `router_fp32` + `mtp_moe_allgpu` into standard MoE decode for every VRAM-resident MoE layer (`L.gpu_hot_experts == NE`), eliminating up to **`96` `submit_and_wait()` stalls/token** on 48L MoE models (Hyper-Connections, mixed GPU/CPU residency, multi-slab safe; `OROCHI_ALLGPU_MOE_STEP=0|1`).
+- **Universal `attn_gqa_step.comp` RDNA2/3 S8 + S4 + D256 + Phase-2 Turbo:** Single-cycle `v_cvt_f32_ubyte0..3` decode (`w ^ 0x80808080u` S8 / nibble-swizzle S4), wave-uniform 3-head fast path (`!has_h3`), triple-LDS merge (`8 → 1` barrier), and parallel Phase 2 (`16 / 16` RADV microbenchmarks faster, up to **`1.27×`**, `0` spills).
+
+### Live RX 6800 XT Shootout — `Dory2-24B-A5.3B` (`s8_s4_sh4`, `v2.7.2` vs `v2.8.0`)
+
+| Benchmark (`AMD RX 6800 XT`, `RADV NAVI21`) | `v2.7.2` / Legacy | `v2.8.0` | Gain / Result |
+|---|---:|---:|---|
+| Decode **`K = 1`** (`ctx=32K`, 160t greedy) | `96.55 tok/s` | **`117.67 tok/s`** | **`+21.9%`** (`70t` prefill **`574.8 tok/s`**, `+36.0%`) |
+| Decode **`K = 2`** (`ctx=32K`, 160t greedy) | `69.31 tok/s` | **`82.78 tok/s`** | **`+19.4%`** (`70t` prefill **`396.6 tok/s`**, `+34.4%`) |
+| Decode **`K = 3`** (`ctx=32K`, 160t greedy) | `53.85 tok/s` | **`64.11 tok/s`** | **`+19.1%`** (`70t` prefill **`303.5 tok/s`**, `+36.2%`) |
+| Decode **`K = 4`** (`ctx=32K`, 160t greedy) | `43.64 tok/s` | **`52.44 tok/s`** | **`+20.2%`** (`70t` prefill **`244.1 tok/s`**, `+35.0%`) |
+| **`25.7K` Prefill** (`K=2`, `ALLGPU_BATCH=0` vs `1`) | `309.5 tok/s` (`83.17s`) | **`409.7 tok/s` (`62.83s`)** | **`+32.4%`**, NIAH **PASS** (`75.66 tok/s` decode) |
+| **`256K` `--kv-vault`** (`window=4096`, `25.7K` NIAH) | `14.87 GiB` (`3.19 GiB` KV) | **`11.74 GiB` (`58.2 MiB` KV)** | **`-3.13 GiB` VRAM**, **`430.9 tok/s`** prefill, NIAH **PASS** |
+
+See **[`docs/RELEASE_NOTES_v2.8.0.md`](./docs/RELEASE_NOTES_v2.8.0.md)**, **[`docs/BLACKADDER_V28_DECODE_AUDIT.md`](./docs/BLACKADDER_V28_DECODE_AUDIT.md)**, and **[`docs/DORY2_KV_VAULT_BLUEPRINT.md`](./docs/DORY2_KV_VAULT_BLUEPRINT.md)** for full technical details, ACO ISA tables, and A/B toggles.
 
 ---
 
@@ -152,6 +179,15 @@ ln -sf orochi build/blackadder
 ### Run All 4 Modalities From One Single 5.0 MB Binary
 
 ```bash
+# 0. Native Looped Dory2-24B-A5.3B (K=1..4 dynamic depth + optional Lossless S8 --kv-vault)
+OROCHI_DORY_QUANT=s8_s4_sh4 OROCHI_DORY_LOOPS=2 OROCHI_DORY_KV_MODE=last_loop \
+  ./build/blackadder run /path/to/dory2-24b-a5b-bf16.gguf \
+  --host 0.0.0.0 --port 8099 --ctx 262144 --think-budget 2048
+# With Lossless S8 KV-Vault (frees >3.1 GiB VRAM @ 256K or unlocks 512K–1M ctx on 16 GB GPUs):
+OROCHI_DORY_QUANT=s8_s4_sh4 OROCHI_DORY_LOOPS=2 OROCHI_DORY_KV_MODE=last_loop \
+  ./build/blackadder run /path/to/dory2-24b-a5b-bf16.gguf \
+  --host 0.0.0.0 --port 8099 --ctx 524288 --kv-vault --kv-vram-window 4096
+
 # 0a. Native Nemotron-Cascade-3-30B-A3B (Mamba-2 + ReLU^2 MoE + NoPE up to 1M ctx on 16 GiB VRAM!)
 ./build/blackadder run /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Heretic-IQ4_NL.gguf \
   --gpu 1 --ctx 262144 --temp 0.0 --max-tokens 256 --prompt "Compute 17 * 23."
@@ -213,7 +249,10 @@ OROCHI_S8_MODE=off ./build/blackadder run /path/to/Nemotron-Labs-Cascade-3-30B-A
 
 ## Documentation & Roadmaps
 
-- **[`BLACKADDER.md`](./BLACKADDER.md)** — Full v2.3 technical dossier, live RX 6800 XT + Radeon 780M omnimodal receipts (`Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2 + ReLU² MoE `148.84 tok/s` & `64K`/`256K` exact needle + `1M` live ctx, Tekken `18/18` BPE & XML `tool_calls`, `FLUX.3-Image-Klein`, Agent-Ready OpenAI `tools`, `256K QSA`, Bouncer drop-in, `Qwen-Image-2.1`, `Z-Image-Turbo`, `ACE-Step` `20.1×` RT, Vision FA2, `blk.40` MTP, and teardown proof).
+- **[`docs/RELEASE_NOTES_v2.8.0.md`](./docs/RELEASE_NOTES_v2.8.0.md)** — BLACKADDER v2.8.0 release notes, RX 6800 XT shootout tables (`Dory2-24B-A5.3B` `K=1..4`, 25.7K All-GPU MoE prefill, 256K lossless S8 `--kv-vault`), usage guide, and A/B toggles.
+- **[`docs/BLACKADDER_V28_DECODE_AUDIT.md`](./docs/BLACKADDER_V28_DECODE_AUDIT.md)** — Bare-metal RDNA2 / ACO ISA roofline, barrier-topology, and zero-drift RADV A/B decode audit.
+- **[`docs/DORY2_KV_VAULT_BLUEPRINT.md`](./docs/DORY2_KV_VAULT_BLUEPRINT.md)** — Lossless S8 (`Q8_K32`) KV-Vault × Looped Dory2 engineering design & profiling notes.
+- **[`BLACKADDER.md`](./BLACKADDER.md)** — Full omnimodal technical dossier (`Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2 + ReLU² MoE `148.84 tok/s` & `64K`/`256K` exact needle + `1M` live ctx, Tekken `18/18` BPE & XML `tool_calls`, `FLUX.3-Image-Klein`, Agent-Ready OpenAI `tools`, `256K QSA`, Bouncer drop-in, `Qwen-Image-2.1`, `Z-Image-Turbo`, `ACE-Step` `20.1×` RT, Vision FA2, `blk.40` MTP, and teardown proof).
 - **[`docs/BOUNCER_DROPIN.md`](./docs/BOUNCER_DROPIN.md)** — Verified Phoenix Bouncer / `llama-server` drop-in contract, zero-edit launch recipe, and 64K/128K/256K RX 6800 XT VRAM budget tables.
 - **[`QWEN4_ROADMAP.md`](./QWEN4_ROADMAP.md)** — `Qwen4-35B-A3B` (`qwen4exp`) architecture & completed **M1–M4 + v2.0 Vision** receipts.
 - **[`SECURITY.md`](./SECURITY.md)** · **[`LICENSE`](./LICENSE)** (`GNU AGPL-3.0`) · **[`COMMERCIAL_LICENSE.md`](./COMMERCIAL_LICENSE.md)** (upstream OROCHI licensing).

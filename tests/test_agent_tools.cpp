@@ -869,6 +869,88 @@ static void test_reasoning_effort_and_tool_replay_cache() {
     printf("[PASS] Suite 6: OpenAI reasoning_effort mapping & rich tool-call replay prefix-cache suffix\n");
 }
 
+static void test_v271_chat_template_kwargs_and_unclosed_think_recovery() {
+    auto tools = parse_tools_array(sample_tools_json());
+
+    // 1. Nested chat_template_kwargs.enable_thinking / .think + explicit flag precedence
+    struct CtkCase { const char* json; bool exp_think; int exp_rs; bool exp_explicit; };
+    const CtkCase ctk_cases[] = {
+        { R"({"chat_template_kwargs":{"enable_thinking":true}})",                       true,  -1, true  },
+        { R"({"chat_template_kwargs":{"enable_thinking":false}})",                      false, -1, true  },
+        { R"({"chat_template_kwargs":{"think":true}})",                                 true,  -1, true  },
+        { R"({"chat_template_kwargs":{"enable_thinking":true},"enable_thinking":false})", false, -1, true },
+        { R"({"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"high"})", true, 8, true },
+        { R"({"chat_template_kwargs":{"other":123}})",                                  false, -1, false },
+        { R"({"model":"dory2-24b-a5b"})",                                               false, -1, false },
+        { R"({"reasoning_effort":"bogus"})",                                            false, -1, false },
+    };
+    for (const auto& c : ctk_cases) {
+        bool th = false; int rs = -1; bool exp = false;
+        parse_reasoning_params(c.json, th, rs, &exp);
+        assert(th == c.exp_think);
+        assert(rs == c.exp_rs);
+        assert(exp == c.exp_explicit);
+    }
+
+    // 2. Non-streaming: valid XML & JSON <tool_call> inside unclosed <think> is recovered cleanly
+    std::string unclosed_xml =
+        "Let me check the file hash right away.\n"
+        "<tool_call>\n<function=sha256_file>\n<parameter=path>\n/var/quarantine/drop_04\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    auto ux = parse_qwen_assistant_output(unclosed_xml, tools, true);
+    assert(ux.reasoning == "Let me check the file hash right away.");
+    assert(ux.content.empty());
+    assert(ux.tool_calls.size() == 1);
+    assert(ux.tool_calls[0].name == "sha256_file");
+    std::string p_val;
+    assert(parse_json_string_field(ux.tool_calls[0].arguments, "path", p_val) && p_val == "/var/quarantine/drop_04");
+
+    // 3. Non-streaming: parallel <tool_call>s after prose mentioning <tool_call> inside unclosed <think>
+    std::string unclosed_prose_then_parallel =
+        "I should use <tool_call> syntax here.\n"
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Denver\", \"unit\": \"fahrenheit\"}}\n</tool_call>\n"
+        "<tool_call>\n<function=sha256_file>\n<parameter=path>\n/etc/hosts\n</parameter>\n</function>\n</tool_call>";
+    auto up = parse_qwen_assistant_output(unclosed_prose_then_parallel, tools, true);
+    assert(up.reasoning == "I should use <tool_call> syntax here.");
+    assert(up.content.empty());
+    assert(up.tool_calls.size() == 2);
+    assert(up.tool_calls[0].name == "get_weather");
+    assert(up.tool_calls[1].name == "sha256_file");
+
+    // 4. Non-streaming: prose mentioning <tool_call> inside unclosed <think> with NO valid call -> stays in reasoning!
+    std::string unclosed_prose_only =
+        "I might emit a <tool_call> later if needed, still thinking about architecture...";
+    auto uo = parse_qwen_assistant_output(unclosed_prose_only, tools, true);
+    assert(uo.reasoning == unclosed_prose_only);
+    assert(uo.content.empty());
+    assert(uo.tool_calls.empty());
+
+    // 5. Streaming (1-byte..full): unclosed <think> + valid <tool_call> + <|im_end|> AND without <|im_end|>
+    run_stream_chunk_sizes(false, true, tools, unclosed_xml, "Let me check the file hash right away.", "", 1);
+    run_stream_chunk_sizes(false, true, tools, unclosed_prose_then_parallel, "I should use <tool_call> syntax here.", "", 2);
+    run_stream_chunk_sizes(false, true, tools, unclosed_prose_only, unclosed_prose_only, "", 0);
+
+    // 6. Streaming (1-byte..full): draft <tool_call> INSIDE properly closed <think>...</think> MUST NOT fire!
+    std::string closed_draft_then_real =
+        "Draft: <tool_call>\n{\"name\":\"sha256_file\",\"arguments\":{\"path\":\"/fake\"}}\n</tool_call>\n</think>\n"
+        "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"location\":\"Miami\",\"unit\":\"fahrenheit\"}}\n</tool_call><|im_end|>";
+    run_stream_chunk_sizes(false, true, tools, closed_draft_then_real,
+                           "Draft: <tool_call>\n{\"name\":\"sha256_file\",\"arguments\":{\"path\":\"/fake\"}}\n</tool_call>",
+                           "", 1);
+    {
+        ChatStreamParser sp(false, true, true, tools, "");
+        std::vector<ToolCall> got;
+        for (char c : closed_draft_then_real) {
+            auto d = sp.push(std::string(1, c));
+            for (auto& tc : d.tool_calls) got.push_back(std::move(tc));
+        }
+        auto f = sp.finish();
+        for (auto& tc : f.tool_calls) got.push_back(std::move(tc));
+        assert(got.size() == 1 && got[0].name == "get_weather");
+    }
+
+    printf("[PASS] Suite 7: [v2.7.1] chat_template_kwargs.enable_thinking & unclosed-<think> <tool_call> recovery\n");
+}
+
 int main() {
     test_muse_bpe_multidigit_and_regressions();
     test_request_parsing_and_tool_choice();
@@ -876,6 +958,7 @@ int main() {
     test_qwen_formatting_and_parsing();
     test_streaming_and_sse_delta_tool_calls();
     test_reasoning_effort_and_tool_replay_cache();
-    printf("\nALL BLACKADDER v2.2 AGENT-TOOLS TESTS PASSED (ASan+UBSan clean)!\n");
+    test_v271_chat_template_kwargs_and_unclosed_think_recovery();
+    printf("\nALL BLACKADDER v2.7.1 AGENT-TOOLS TESTS PASSED (ASan+UBSan clean)!\n");
     return 0;
 }

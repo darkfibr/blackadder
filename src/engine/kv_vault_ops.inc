@@ -1,13 +1,14 @@
 // kv_vault_ops.inc — GPU<->CPU Vault Flush, VRAM Compaction, and Quest Top-K Page Recall
     void kv_vault_flush_if_needed(uint32_t incoming_b) {
         if (!kv_vault.active || kv_vault.layers.empty()) return;
+        if (!kv_vault.b_stg_k.buf || !kv_vault.b_stg_v.buf) return;
         const uint32_t sink = kv_vault.sink_len;
         const uint32_t fc   = kv_vault.flush_chunk;
         if (fc == 0u) return;
 
         while (kv_vault.hot_len + incoming_b > kv_vault.hot_limit) {
             const uint32_t hl = kv_vault.hot_len;
-            if (hl <= sink + fc) return;
+            if (hl < sink + fc) return;
 
             auto t0 = std::chrono::steady_clock::now();
 
@@ -16,15 +17,18 @@
             begin_cmd();
             size_t stg_off_u32 = 0;
             for (const auto& vl : kv_vault.layers) {
-                const uint32_t s4s = vl.s4_stride;
+                const uint32_t kvs = vl.kv_stride ? vl.kv_stride : vl.s4_stride;
                 for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                    VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)sink) * (VkDeviceSize)s4s) * 4ULL;
+                    VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)sink) * (VkDeviceSize)kvs) * 4ULL;
                     VkDeviceSize dst_off = (VkDeviceSize)stg_off_u32 * 4ULL;
-                    VkDeviceSize sz      = (VkDeviceSize)fc * (VkDeviceSize)s4s * 4ULL;
-                    VkBufferCopy cp{src_off, dst_off, sz};
-                    vkCmdCopyBuffer(cmd, b_kcache.buf, kv_vault.b_stg_k.buf, 1, &cp);
-                    vkCmdCopyBuffer(cmd, b_vcache.buf, kv_vault.b_stg_v.buf, 1, &cp);
-                    stg_off_u32 += (size_t)fc * s4s;
+                    VkDeviceSize sz      = (VkDeviceSize)fc * (VkDeviceSize)kvs * 4ULL;
+                    if (src_off + sz <= b_kcache.size && src_off + sz <= b_vcache.size &&
+                        dst_off + sz <= kv_vault.b_stg_k.size && dst_off + sz <= kv_vault.b_stg_v.size) {
+                        VkBufferCopy cp{src_off, dst_off, sz};
+                        vkCmdCopyBuffer(cmd, b_kcache.buf, kv_vault.b_stg_k.buf, 1, &cp);
+                        vkCmdCopyBuffer(cmd, b_vcache.buf, kv_vault.b_stg_v.buf, 1, &cp);
+                    }
+                    stg_off_u32 += (size_t)fc * kvs;
                 }
             }
             auto transfer_barrier = [&]() {
@@ -37,28 +41,32 @@
             for (uint32_t off = sink + fc; off < hl; off += fc) {
                 uint32_t cnt = std::min(fc, hl - off);
                 for (const auto& vl : kv_vault.layers) {
-                    const uint32_t s4s = vl.s4_stride;
+                    const uint32_t kvs = vl.kv_stride ? vl.kv_stride : vl.s4_stride;
                     for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                        VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)off) * (VkDeviceSize)s4s) * 4ULL;
-                        VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)(off - fc)) * (VkDeviceSize)s4s) * 4ULL;
-                        VkDeviceSize sz      = (VkDeviceSize)cnt * (VkDeviceSize)s4s * 4ULL;
-                        VkBufferCopy cp{src_off, dst_off, sz};
-                        vkCmdCopyBuffer(cmd, b_kcache.buf, b_kcache.buf, 1, &cp);
-                        vkCmdCopyBuffer(cmd, b_vcache.buf, b_vcache.buf, 1, &cp);
+                        VkDeviceSize src_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)off) * (VkDeviceSize)kvs) * 4ULL;
+                        VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)(off - fc)) * (VkDeviceSize)kvs) * 4ULL;
+                        VkDeviceSize sz      = (VkDeviceSize)cnt * (VkDeviceSize)kvs * 4ULL;
+                        if (src_off + sz <= b_kcache.size && dst_off + sz <= b_kcache.size) {
+                            VkBufferCopy cp{src_off, dst_off, sz};
+                            vkCmdCopyBuffer(cmd, b_kcache.buf, b_kcache.buf, 1, &cp);
+                            vkCmdCopyBuffer(cmd, b_vcache.buf, b_vcache.buf, 1, &cp);
+                        }
                     }
                 }
                 transfer_barrier();
             }
             submit_and_wait();
 
-            // 3. Compress staged chunk into 4-bit/2-bit CPU Vault pages
+            // 3. Stage flushed chunk into lossless S8 / S4 (or optional 2-bit) CPU Vault pages
             uint64_t chunk_abs_pos0 = (uint64_t)sink + kv_vault.total_flushed_toks;
             kv_vault.compress_staged_chunk(pool, chunk_abs_pos0, fc);
             kv_vault.hot_len -= fc;
             kv_vault.total_flushed_toks += fc;
             kv_vault.recalled_len = 0u;
-            for (auto& vl : kv_vault.layers)
+            for (auto& vl : kv_vault.layers) {
+                vl.recalled_toks = 0u;
                 for (auto& lr : vl.last_recalled) lr.clear();
+            }
 
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             printf("[OROCHI KV-VAULT] Flushed %u tok -> %u %ubit CPU pages (%u tok/pg) in %.1f ms "
@@ -84,12 +92,14 @@
         const uint32_t D = vl.head_dim;
         const uint32_t G = n_q / std::max(1u, vl.n_kv);
         const uint32_t ng = D >> 5u;
-        const uint32_t s4s = vl.s4_stride;
+        const uint32_t kvs = vl.kv_stride ? vl.kv_stride : vl.s4_stride;
         const uint32_t s2s = vl.s2_stride;
         const uint32_t out_toks = K * ps;
-        const bool use_v2 = (kv_vault.v_bits == 2u);
+        const bool is_s8 = kv_vault.kv_s8;
+        const bool use_v2 = (!is_s8 && kv_vault.v_bits == 2u);
         uint32_t* stg_k = (uint32_t*)kv_vault.b_stg_k.mapped;
         uint32_t* stg_v = (uint32_t*)kv_vault.b_stg_v.mapped;
+        if (!stg_k || !stg_v) return 0u;
 
         if (K == np) {
             return kv_vault.select_and_stage_recall(pool, li, q_rot, n_q, changed_mask);
@@ -106,15 +116,17 @@
         const size_t q_floats = (size_t)n_q * D;
         const size_t q_groups = (size_t)n_q * ng;
         if (sc.q_local.size() < q_floats) sc.q_local.resize(q_floats);
-        if (sc.qx.size() < q_floats)      sc.qx.resize(q_floats);
-        if (sc.qs.size() < q_groups)      sc.qs.resize(q_groups);
-        if (sc.qb.size() < q_groups)      sc.qb.resize(q_groups);
         std::memcpy(sc.q_local.data(), q_rot, q_floats * sizeof(float));
-        for (uint32_t qh = 0; qh < n_q; ++qh) {
-            KvVault::quant_q_for_s4_kv(sc.q_local.data() + (size_t)qh * D, D,
-                                       sc.qx.data() + (size_t)qh * D,
-                                       sc.qs.data() + (size_t)qh * ng,
-                                       sc.qb.data() + (size_t)qh * ng);
+        if (!is_s8) {
+            if (sc.qx.size() < q_floats) sc.qx.resize(q_floats);
+            if (sc.qs.size() < q_groups) sc.qs.resize(q_groups);
+            if (sc.qb.size() < q_groups) sc.qb.resize(q_groups);
+            for (uint32_t qh = 0; qh < n_q; ++qh) {
+                KvVault::quant_q_for_s4_kv(sc.q_local.data() + (size_t)qh * D, D,
+                                           sc.qx.data() + (size_t)qh * D,
+                                           sc.qs.data() + (size_t)qh * ng,
+                                           sc.qb.data() + (size_t)qh * ng);
+            }
         }
 
         const uint32_t total_hp = vl.n_kv * np;
@@ -126,25 +138,32 @@
             for (uint32_t hp = hp0; hp < hp1; ++hp) {
                 uint32_t h = hp / np;
                 uint32_t p = hp - h * np;
-                const int8_t* qx_h = sc.qx.data() + (size_t)(h * G) * D;
-                const float*  qs_h = sc.qs.data() + (size_t)(h * G) * ng;
-                const float*  qb_h = sc.qb.data() + (size_t)(h * G) * ng;
-                const float*  qf_h = sc.q_local.data() + (size_t)(h * G) * D;
-                const uint32_t* pk = vl.pages[p].k_s4.data() + (size_t)h * ps * s4s;
+                const float* qf_h = sc.q_local.data() + (size_t)(h * G) * D;
+                const uint32_t* pk = vl.pages[p].k_s4.data() + (size_t)h * ps * kvs;
                 float best_tok = -1e30f;
-                for (uint32_t t = 0; t < ps; ++t) {
-                    const uint32_t* tok_k = pk + (size_t)t * s4s;
-                    float sc_t = -1e30f;
-                    for (uint32_t g0 = 0; g0 < G; g0 += 16u) {
-                        uint32_t gc = std::min<uint32_t>(16u, G - g0);
-                        float sg = KvVault::max_g_dot_k_s4(tok_k, D, gc,
-                                                           qx_h + (size_t)g0 * D,
-                                                           qs_h + (size_t)g0 * ng,
-                                                           qb_h + (size_t)g0 * ng,
-                                                           qf_h + (size_t)g0 * D);
-                        if (sg > sc_t) sc_t = sg;
+                if (is_s8) {
+                    for (uint32_t t = 0; t < ps; ++t) {
+                        float sc_t = KvVault::max_g_dot_k_s8(pk + (size_t)t * kvs, D, G, qf_h);
+                        if (sc_t > best_tok) best_tok = sc_t;
                     }
-                    if (sc_t > best_tok) best_tok = sc_t;
+                } else {
+                    const int8_t* qx_h = sc.qx.data() + (size_t)(h * G) * D;
+                    const float*  qs_h = sc.qs.data() + (size_t)(h * G) * ng;
+                    const float*  qb_h = sc.qb.data() + (size_t)(h * G) * ng;
+                    for (uint32_t t = 0; t < ps; ++t) {
+                        const uint32_t* tok_k = pk + (size_t)t * kvs;
+                        float sc_t = -1e30f;
+                        for (uint32_t g0 = 0; g0 < G; g0 += 16u) {
+                            uint32_t gc = std::min<uint32_t>(16u, G - g0);
+                            float sg = KvVault::max_g_dot_k_s4(tok_k, D, gc,
+                                                               qx_h + (size_t)g0 * D,
+                                                               qs_h + (size_t)g0 * ng,
+                                                               qb_h + (size_t)g0 * ng,
+                                                               qf_h + (size_t)g0 * D);
+                            if (sg > sc_t) sc_t = sg;
+                        }
+                        if (sc_t > best_tok) best_tok = sc_t;
+                    }
                 }
                 sc.page_scores[hp] = best_tok;
             }
@@ -180,28 +199,29 @@
             std::sort(sc.picked.begin(), sc.picked.begin() + K);
 
             auto& last_h = vl.last_recalled[h];
-            if (kv_vault.recalled_len == out_toks && last_h.size() == K &&
+            if (vl.recalled_toks == out_toks && last_h.size() == K &&
                 std::memcmp(last_h.data(), sc.picked.data(), (size_t)K * sizeof(int)) == 0) {
                 continue;
             }
             if (h < 64u) changed_mask |= (1ULL << h);
             last_h.assign(sc.picked.begin(), sc.picked.begin() + K);
-            uint32_t* dst_hk = stg_k + (size_t)h * out_toks * s4s;
-            uint32_t* dst_hv = stg_v + (size_t)h * out_toks * s4s;
+            uint32_t* dst_hk = stg_k + (size_t)h * out_toks * kvs;
+            uint32_t* dst_hv = stg_v + (size_t)h * out_toks * kvs;
             for (uint32_t k = 0; k < K; ++k) {
                 const auto& pg = vl.pages[sc.picked[k]];
-                const uint32_t* src_k = pg.k_s4.data() + (size_t)h * ps * s4s;
-                std::memcpy(dst_hk + (size_t)(k * ps) * s4s, src_k, (size_t)ps * s4s * sizeof(uint32_t));
+                const uint32_t* src_k = pg.k_s4.data() + (size_t)h * ps * kvs;
+                std::memcpy(dst_hk + (size_t)(k * ps) * kvs, src_k, (size_t)ps * kvs * sizeof(uint32_t));
                 if (!use_v2) {
-                    const uint32_t* src_v = pg.v_s4.data() + (size_t)h * ps * s4s;
-                    std::memcpy(dst_hv + (size_t)(k * ps) * s4s, src_v, (size_t)ps * s4s * sizeof(uint32_t));
+                    const uint32_t* src_v = pg.v_s4.data() + (size_t)h * ps * kvs;
+                    std::memcpy(dst_hv + (size_t)(k * ps) * kvs, src_v, (size_t)ps * kvs * sizeof(uint32_t));
                 } else {
                     const uint32_t* src_v = pg.v_s2.data() + (size_t)h * ps * s2s;
                     for (uint32_t t = 0; t < ps; ++t)
-                        KvVault::dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * ps + t) * s4s);
+                        KvVault::dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * ps + t) * kvs);
                 }
             }
         }
+        vl.recalled_toks = out_toks;
 
         if (kv_vault.debug_recall && kv_vault.fresh_decode_tokens < 4u &&
             (vi == 0 || vi == (int)kv_vault.layers.size() / 2 || vi == (int)kv_vault.layers.size() - 1)) {
@@ -221,7 +241,14 @@
         if (!kv_vault.has_vault_pages()) return 0u;
         int vi = (li >= 0 && li < (int)kv_vault.layer_to_vault.size()) ? kv_vault.layer_to_vault[li] : -1;
         if (vi < 0) return 0u;
-        if (!do_refresh && kv_vault.recalled_len > 0u) { barrier(); return kv_vault.recalled_len; }
+        const auto& vl_ro = kv_vault.layers[vi];
+        if (!do_refresh && vl_ro.recalled_toks > 0u) { barrier(); return vl_ro.recalled_toks; }
+        VkBuffer qrot_src = (model.cfg.is_dory2 || b_qrot.buf == VK_NULL_HANDLE) ? b_qrot_b.buf : b_qrot.buf;
+        VkDeviceSize q_bytes = (VkDeviceSize)n_q * (VkDeviceSize)head_dim * 4ULL;
+        if (qrot_src == VK_NULL_HANDLE || !kv_vault.b_q_rb.buf || !kv_vault.b_q_rb.mapped || q_bytes > kv_vault.b_q_rb.size) {
+            barrier();
+            return vl_ro.recalled_toks;
+        }
 
         // Read rotated Q [n_q * head_dim] from GPU -> CPU
         auto tr0 = std::chrono::steady_clock::now();
@@ -229,8 +256,8 @@
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        VkBufferCopy cq{0, 0, (VkDeviceSize)n_q * head_dim * 4ULL};
-        vkCmdCopyBuffer(cmd, b_qrot.buf, kv_vault.b_q_rb.buf, 1, &cq);
+        VkBufferCopy cq{0, 0, q_bytes};
+        vkCmdCopyBuffer(cmd, qrot_src, kv_vault.b_q_rb.buf, 1, &cq);
         submit_and_wait();
         auto tr1 = std::chrono::steady_clock::now();
 
@@ -241,15 +268,20 @@
         begin_cmd();
         if (rlen > 0u && changed_mask != 0ULL) {
             const auto& vl = kv_vault.layers[vi];
-            const uint32_t s4s = vl.s4_stride;
-            for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                if (h < 64u && (changed_mask & (1ULL << h)) == 0ULL) continue;
-                VkDeviceSize src_off = (VkDeviceSize)h * (VkDeviceSize)rlen * (VkDeviceSize)s4s * 4ULL;
-                VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)kv_vault.hot_limit) * (VkDeviceSize)s4s) * 4ULL;
-                VkDeviceSize sz      = (VkDeviceSize)rlen * (VkDeviceSize)s4s * 4ULL;
-                VkBufferCopy cp{src_off, dst_off, sz};
-                vkCmdCopyBuffer(cmd, kv_vault.b_stg_k.buf, b_kcache.buf, 1, &cp);
-                vkCmdCopyBuffer(cmd, kv_vault.b_stg_v.buf, b_vcache.buf, 1, &cp);
+            const uint32_t kvs = vl.kv_stride ? vl.kv_stride : vl.s4_stride;
+            if (kv_vault.hot_limit + rlen <= vl.max_slots) {
+                for (uint32_t h = 0; h < vl.n_kv; ++h) {
+                    if (h < 64u && (changed_mask & (1ULL << h)) == 0ULL) continue;
+                    VkDeviceSize src_off = (VkDeviceSize)h * (VkDeviceSize)rlen * (VkDeviceSize)kvs * 4ULL;
+                    VkDeviceSize dst_off = ((VkDeviceSize)vl.kv_base_u32 + ((VkDeviceSize)h * (VkDeviceSize)vl.max_slots + (VkDeviceSize)kv_vault.hot_limit) * (VkDeviceSize)kvs) * 4ULL;
+                    VkDeviceSize sz      = (VkDeviceSize)rlen * (VkDeviceSize)kvs * 4ULL;
+                    if (src_off + sz <= kv_vault.b_stg_k.size && src_off + sz <= kv_vault.b_stg_v.size &&
+                        dst_off + sz <= b_kcache.size && dst_off + sz <= b_vcache.size) {
+                        VkBufferCopy cp{src_off, dst_off, sz};
+                        vkCmdCopyBuffer(cmd, kv_vault.b_stg_k.buf, b_kcache.buf, 1, &cp);
+                        vkCmdCopyBuffer(cmd, kv_vault.b_stg_v.buf, b_vcache.buf, 1, &cp);
+                    }
+                }
             }
             VkMemoryBarrier tb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             tb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

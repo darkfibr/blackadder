@@ -249,6 +249,12 @@
 
     int step(int tok_id, int pos, bool skip_lm = false) {
         if (check_cancel_requested()) return 0;
+        if (model.cfg.is_dory2) {
+            if (tok_id < 0 || tok_id >= model.cfg.vocab_size) tok_id = 0;
+            if (pos == 0) kv_tok_ids.clear();
+            if (pos == (int)kv_tok_ids.size()) kv_tok_ids.push_back(tok_id);
+            return step_dory2(tok_id, pos, skip_lm);
+        }
         const auto& C = model.cfg;
         int H = C.hidden_size, I = C.intermediate_size, V = C.vocab_size;
         if (tok_id < 0 || tok_id >= V) tok_id = 0;
@@ -484,10 +490,10 @@
                 } else {
                     // Single-sublayer Non-Gated ReLU^2 MoE block ('E')
                     const int NE = C.num_experts, TK = C.num_experts_per_tok, MI = C.moe_intermediate_size;
-                    const bool full_gpu_l  = (L.gpu_hot_experts == NE) && p_router_gpu.pipe &&
+                    const bool full_gpu_l  = allgpu_moe_step_enabled && (L.gpu_hot_experts == NE) && p_router_gpu.pipe &&
                                              L.gpu_exp_slab >= 0 && L.gpu_exp_slab < (int)p_nh_moe_gpu.size() &&
                                              p_nh_moe_gpu[L.gpu_exp_slab].pipe;
-                    const bool full_pcie_l = (L.gpu_hot_experts == 0) && cpu_slab_gpu_active && p_router_gpu.pipe &&
+                    const bool full_pcie_l = allgpu_moe_step_enabled && (L.gpu_hot_experts == 0) && cpu_slab_gpu_active && p_router_gpu.pipe &&
                                              ((int)p_nh_moe_gpu.size() > n_s4_slabs) && p_nh_moe_gpu[n_s4_slabs].pipe;
                     if (full_gpu_l || full_pcie_l) {
                         // Zero-Stall 4-Wave Autonomous All-GPU MoE (0 submit_and_wait, 0 CPU readback, shared overlapped!)
@@ -535,6 +541,7 @@
                         dispatch(pm, &mpc, sizeof(mpc), ((uint32_t)H + 7u) / 8u);
                         barrier();
                         moe_gpu_hits_total += (uint64_t)TK;
+                        allgpu_moe_step_layers_run++;
                         continue;
                     }
 
@@ -553,6 +560,7 @@
                         emit_w(p_sl_d, p_s8_d, L.wdown);
                     }
                     submit_and_wait();
+                    host_moe_step_syncs++;
 
                     const float* rb_moe = (const float*)b_rb.mapped;
                     const float* rlog = rb_moe + H;
@@ -622,6 +630,7 @@
                     ORO_VK_CHECK(vkQueueSubmit(queue, 1, &si, sync_fence));
                     run_cpu_moe_experts(L, cpu_x.data(), cpu_misses, cpu_sub.data());
                     ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
+                    host_moe_step_syncs++;
                     begin_cmd();
                     std::memcpy(io, cpu_sub.data(), (size_t)H * 4);
                     dispatch(p_add_io, &va, sizeof(va), ((uint32_t)H + 255u) / 256u);
@@ -785,6 +794,88 @@
             }
 
             if (C.is_moe && !L.is_dense_layer) {
+                const int NE = C.num_experts, TK = C.num_experts_per_tok, MI = C.moe_intermediate_size;
+                const bool use_allgpu_moe =
+                    allgpu_moe_step_enabled &&
+                    !C.moe_non_gated && !C.use_gelu &&
+                    (L.gpu_hot_experts == NE) &&
+                    (NE > 0 && NE <= 256) && (TK > 0 && TK <= 16 && TK <= NE) &&
+                    (H >= 128 && (H % 128) == 0 && MI >= 128 && (MI % 128) == 0) &&
+                    (!L.has_shared_expert || (C.shared_expert_intermediate_size > 0 && p_swiglu.pipe)) &&
+                    p_router_gpu.pipe &&
+                    L.gpu_exp_slab >= 0 && L.gpu_exp_slab < n_s4_slabs &&
+                    L.gpu_exp_slab < (int)b_slabs.size() &&
+                    L.gpu_exp_slab < (int)p_nh_moe_gpu.size() &&
+                    p_nh_moe_gpu[L.gpu_exp_slab].pipe &&
+                    model.exp_one_bytes > 0ULL &&
+                    ((L.gpu_exp_off & 15ULL) == 0ULL) &&
+                    ((model.exp_one_bytes & 15ULL) == 0ULL) &&
+                    ((L.gpu_exp_off + (uint64_t)NE * model.exp_one_bytes) <= b_slabs[L.gpu_exp_slab].size) &&
+                    (((uint64_t)L.router_off + (uint64_t)NE * (uint64_t)H) * 4ULL <= b_misc.size) &&
+                    (!L.has_shared_gate || (((uint64_t)L.sh_gate_off + (uint64_t)H) * 4ULL <= b_misc.size)) &&
+                    (!L.has_router_bias || (((uint64_t)L.router_bias_off + (uint64_t)NE) * 4ULL <= b_misc.size));
+                if (use_allgpu_moe) {
+                    // [v2.8] Zero-Stall 4-Wave Autonomous All-GPU MoE Decode (0 submit_and_wait, 0 CPU readbacks!)
+                    struct StdMoeAllGpuPC {
+                        uint32_t mode, H, MI, NE, TK, flags, act_mode, rbias_off;
+                        uint32_t exp_base_u4, exp_base_s32, exp_one_u4, exp_one_s32;
+                        uint32_t off_gq_u4, off_gs_s32, off_uq_u4, off_us_s32, off_dq_u4, off_ds_s32;
+                        float routed_scale;
+                    };
+                    const VkPipe& pm = p_nh_moe_gpu[L.gpu_exp_slab];
+                    const uint32_t mflags = (C.use_sigmoid_router ? 1u : 0u) |
+                                            (C.norm_topk_prob ? 2u : 0u) |
+                                            ((L.has_shared_expert && L.has_shared_gate) ? 4u : 0u) |
+                                            (L.has_shared_expert ? 8u : 0u) |
+                                            (L.has_router_bias ? 16u : 0u) |
+                                            (C.has_hc ? 0u : 64u) /*add_res: 0 overwrites b_x for HC, 64 adds to residual*/ |
+                                            128u /*rlog_off_H*/;
+                    StdMoeAllGpuPC mpc{
+                        0u, (uint32_t)H, (uint32_t)MI, (uint32_t)NE, (uint32_t)TK,
+                        mflags, act_mode, L.has_router_bias ? L.router_bias_off : 0u,
+                        (uint32_t)(L.gpu_exp_off >> 4), (uint32_t)(L.gpu_exp_off >> 2),
+                        (uint32_t)(model.exp_one_bytes >> 4), (uint32_t)(model.exp_one_bytes >> 2),
+                        (uint32_t)(model.exp_off_gq >> 4), (uint32_t)(model.exp_off_gs >> 2),
+                        (uint32_t)(model.exp_off_uq >> 4), (uint32_t)(model.exp_off_us >> 2),
+                        (uint32_t)(model.exp_off_dq >> 4), (uint32_t)(model.exp_off_ds >> 2),
+                        C.routed_scaling_factor
+                    };
+                    // Wave 1: Router GEMV (+ optional shared gate dot) || Shared Expert Gate + Up
+                    struct RouterPC { uint32_t ro, so, H, ne; } rpc{
+                        L.router_off, L.has_shared_gate ? L.sh_gate_off : 0u, (uint32_t)H, (uint32_t)NE
+                    };
+                    dispatch(p_router_gpu, &rpc, sizeof(rpc), ((uint32_t)NE + 4u) / 4u);
+                    if (L.has_shared_expert) {
+                        emit_w(p_sl_g, p_s8_g, L.wgate);
+                        emit_w(p_sl_u, p_s8_u, L.wup);
+                    }
+                    barrier();
+                    // Wave 2: Top-K Router (+ sh_scale) || Shared Expert SwiGLU
+                    dispatch(pm, &mpc, sizeof(mpc), 1u);
+                    if (L.has_shared_expert) {
+                        VecPC vsw{act_mode, (uint32_t)C.shared_expert_intermediate_size, 1.0f, 0u};
+                        dispatch(p_swiglu, &vsw, sizeof(vsw), ((uint32_t)C.shared_expert_intermediate_size + 255u) / 256u);
+                    }
+                    barrier();
+                    // Wave 3: All TK Routed Experts Gate+Up+Act || Shared Expert Down -> b_sub
+                    mpc.mode = 1u;
+                    dispatch2d(pm, &mpc, sizeof(mpc), ((uint32_t)MI + 7u) / 8u, (uint32_t)TK);
+                    if (L.has_shared_expert) emit_w(p_sl_d, p_s8_d, L.wdown);
+                    barrier();
+                    // Wave 4: Fused TK Experts Down + Weighted Reduce + Shared Add (+ Residual if !has_hc) -> b_x
+                    mpc.mode = 2u;
+                    dispatch(pm, &mpc, sizeof(mpc), ((uint32_t)H + 7u) / 8u);
+                    barrier();
+                    moe_gpu_hits_total += (uint64_t)TK;
+                    allgpu_moe_step_layers_run++;
+                    if (C.has_hc) {
+                        HcPC h3{3u, 1u, (uint32_t)H, (uint32_t)C.n_hc, (uint32_t)C.hc_low_rank, hc_lo_str, 0u, C.rms_norm_eps, inv_nhc};
+                        dispatch(p_hc_ops_moe, &h3, sizeof(h3), ((uint32_t)H + 255u) / 256u);
+                        pending_hc_moe_combine_1 = true;
+                    }
+                    continue;
+                }
+
                 // Overlapped Dual-Brain MoE (GPU Router -> CPU-Cached b_rb + GPU Shared/Hot Experts || AVX2 Cold Experts — 100% 4-bit S4!)
                 struct RouterPC { uint32_t ro, so, H, ne; } rpc{L.router_off, L.sh_gate_off, (uint32_t)H, (uint32_t)C.num_experts};
                 dispatch(p_router, &rpc, sizeof(rpc), ((uint32_t)C.num_experts + 4u) / 4u);
@@ -801,12 +892,12 @@
                     emit_w(p_sl_d, p_s8_d, L.wdown);
                 }
                 submit_and_wait();
+                host_moe_step_syncs++;
 
                 // Router Top-K on CPU (<0.02 ms! Supports both Softmax and DeepSeek/GLM-4.5 Sigmoid+Bias routing!)
                 const float* rb_moe = (const float*)b_rb.mapped;
                 const float* rlog = rb_moe + H;
                 float sh_scale = L.has_shared_gate ? (1.0f / (1.0f + std::exp(-rlog[C.num_experts]))) : 1.0f;
-                int NE = C.num_experts, TK = C.num_experts_per_tok, MI = C.moe_intermediate_size;
                 std::vector<std::pair<float, int>> sc_e(NE);
                 std::vector<float> sig_raw;
                 if (C.use_sigmoid_router) {
@@ -883,6 +974,7 @@
                 // Run cold experts in parallel on AVX-512 VNNI / AVX2 while GPU executes!
                 if (!cpu_misses.empty()) run_cpu_moe_experts(L, cpu_x.data(), cpu_misses, cpu_sub.data());
                 ORO_VK_CHECK(vkWaitForFences(dev, 1, &sync_fence, VK_TRUE, UINT64_MAX));
+                host_moe_step_syncs++;
 
                 begin_cmd();
                 if (C.has_hc) {

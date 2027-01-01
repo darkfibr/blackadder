@@ -110,6 +110,7 @@ struct ModelConfig {
         LAYER_MAMBA2          = 1, // single-sublayer Mamba-2 SSM ('M')
         LAYER_ATTN_ONLY       = 2, // single-sublayer NoPE/GQA Attention ('*')
         LAYER_MOE_ONLY        = 3, // single-sublayer MoE/MLP ('E')
+        LAYER_GDP             = 4, // single-sublayer Gated DeltaProduct ('M' in Dory2)
     };
     bool is_nemotron_h = false;
     bool has_mamba2 = false;
@@ -123,6 +124,82 @@ struct ModelConfig {
     int n_moe_only_layers = 0;
     std::vector<uint8_t> layer_kind; // [num_hidden_layers] LayerKind (empty for standard models)
 
+    // Looped Hybrid Gated DeltaProduct (NVIDIA-Nemotron-Labs-Dory2.0-4B `dory2`)
+    bool is_dory2 = false;
+    bool has_gdp = false;
+    int dory_n_input = 0;
+    int dory_n_recurrent = 0;
+    int dory_n_output = 0;
+    int dory_num_loops = 2;       // active runtime loop count K in [1..dory_max_loops]
+    int dory_gguf_num_loops = 4;  // default value recorded in GGUF metadata
+    int dory_max_loops = 4;       // loop_conditioning_max_loops
+    int dory_cond_dim = 256;      // loop_conditioning_hidden_size
+    int dory_adapter_rank = 256;  // loop_adapter_rank
+    bool dory_input_mixing = true;
+    bool dory_kv_last_loop = true; // true = share KV across loops on recurrent attn layers (2.5x less KV @ K=4)
+    int dory_m_hh = 3;             // linear_num_householder (Householder sub-steps per token)
+    float dory_router_norm_eps = 6.103515625e-5f; // 2^-14 matches shaders/relu2_moe_ops.comp
+    bool dory_has_shared_expert = false;
+    std::string dory_layer_pattern; // physical pattern [num_hidden_layers]: 'M'=GDP, '-'=ReLU^2 MLP, 'E'=ReLU^2 Sparse MoE, '*'=NoPE GQA
+
+    int dory_conv_dim() const {
+        return dory_m_hh * lin_nv * lin_vd + (dory_m_hh + 1) * lin_nk * lin_kd;
+    }
+    int dory_virt_layers() const {
+        if (!is_dory2) return num_hidden_layers;
+        return dory_n_input + dory_n_recurrent * dory_num_loops + dory_n_output;
+    }
+    int dory_phys_layer(int virt_il) const {
+        if (!is_dory2) return virt_il;
+        if (virt_il < dory_n_input) return virt_il;
+        int rec_span = dory_n_recurrent * dory_num_loops;
+        if (virt_il < dory_n_input + rec_span) {
+            return dory_n_input + ((virt_il - dory_n_input) % std::max(1, dory_n_recurrent));
+        }
+        return dory_n_input + dory_n_recurrent + (virt_il - dory_n_input - rec_span);
+    }
+    int dory_loop_idx(int virt_il) const {
+        if (!is_dory2 || virt_il < dory_n_input) return -1;
+        int rec_span = dory_n_recurrent * dory_num_loops;
+        if (virt_il < dory_n_input + rec_span) {
+            return (virt_il - dory_n_input) / std::max(1, dory_n_recurrent);
+        }
+        return dory_num_loops; // output block uses final loop conditioning c_{K-1}
+    }
+    int dory_gdp_virt_count(int loops_override = -1) const {
+        if (!is_dory2) return 0;
+        int K = (loops_override > 0) ? loops_override : dory_num_loops;
+        int n_in = 0, n_rec = 0, n_out = 0;
+        for (int p = 0; p < (int)dory_layer_pattern.size(); ++p) {
+            if (dory_layer_pattern[p] != 'M') continue;
+            if (p < dory_n_input) ++n_in;
+            else if (p < dory_n_input + dory_n_recurrent) ++n_rec;
+            else ++n_out;
+        }
+        return n_in + n_rec * K + n_out;
+    }
+    int dory_kv_slot_count() const {
+        return dory_kv_last_loop ? num_hidden_layers : (dory_n_input + dory_n_recurrent * dory_max_loops + dory_n_output);
+    }
+    int dory_kv_slot(int virt_il) const {
+        if (dory_kv_last_loop) return dory_phys_layer(virt_il);
+        int rec_span = dory_n_recurrent * dory_num_loops;
+        if (virt_il < dory_n_input + rec_span) return virt_il;
+        return dory_n_input + dory_n_recurrent * dory_max_loops + (virt_il - dory_n_input - rec_span);
+    }
+    bool dory_is_gdp_phys(int p) const {
+        return is_dory2 && p >= 0 && p < (int)dory_layer_pattern.size() && dory_layer_pattern[p] == 'M';
+    }
+    bool dory_is_attn_phys(int p) const {
+        return is_dory2 && p >= 0 && p < (int)dory_layer_pattern.size() && dory_layer_pattern[p] == '*';
+    }
+    bool dory_is_mlp_phys(int p) const {
+        return is_dory2 && p >= 0 && p < (int)dory_layer_pattern.size() && dory_layer_pattern[p] == '-';
+    }
+    bool dory_is_moe_phys(int p) const {
+        return is_dory2 && p >= 0 && p < (int)dory_layer_pattern.size() && dory_layer_pattern[p] == 'E';
+    }
+
     int mamba_conv_dim() const { return mamba_d_inner + 2 * mamba_n_group * mamba_d_state; }
     int mamba_in_proj_dim() const { return 2 * mamba_d_inner + 2 * mamba_n_group * mamba_d_state + mamba_n_head; }
     uint8_t get_layer_kind(int li) const {
@@ -131,11 +208,14 @@ struct ModelConfig {
     bool is_mamba2_layer(int li) const { return get_layer_kind(li) == LAYER_MAMBA2; }
     bool is_attn_only_layer(int li) const { return get_layer_kind(li) == LAYER_ATTN_ONLY; }
     bool is_moe_only_layer(int li) const { return get_layer_kind(li) == LAYER_MOE_ONLY; }
+    bool is_gdp_layer(int li) const { return get_layer_kind(li) == LAYER_GDP; }
     bool has_kv_cache_layer(int li) const {
+        if (is_dory2) return dory_is_attn_phys(li);
         if (is_nemotron_h) return is_attn_only_layer(li);
         return !is_linear_layer(li);
     }
     bool is_moe_layer(int li) const {
+        if (is_dory2) return dory_is_moe_phys(li);
         if (is_nemotron_h) return is_moe_only_layer(li);
         return is_moe && (li >= first_k_dense_replace);
     }
@@ -204,7 +284,7 @@ struct ModelConfig {
         return (global_rope_theta > 0.0f && !is_sliding_layer(li)) ? global_rope_theta : rope_theta;
     }
     int layer_rot_dim(int li) const {
-        if (is_nemotron_h) return 0; // Pure NoPE attention verified in llama.cpp nemotron-h.cpp
+        if (is_nemotron_h || is_dory2) return 0; // Pure NoPE attention verified in llama.cpp nemotron-h.cpp / dory2.cpp
         if (global_no_rope && !is_sliding_layer(li)) return 0;
         int d = layer_head_dim(li);
         float pf = (global_rope_theta > 0.0f && !is_sliding_layer(li)) ? global_partial_rotary_factor : partial_rotary_factor;
@@ -436,6 +516,76 @@ struct ModelConfig {
                     else                     { layer_kind[li] = LAYER_MOE_ONLY;  n_moe_only_layers++; }
                 }
             }
+        }
+        if (model_type == "dory2" || model_type == "dory2_moe") {
+            is_dory2 = true;
+            has_gdp = true;
+            has_deltanet = false;
+            has_mamba2 = false;
+            one_plus_w_norm = false;
+            use_relu2 = true;
+            rot_dim = 0;
+            partial_rotary_factor = 0.0f;
+            lin_nk = get_int(js, "linear_num_key_heads", 8, base);
+            lin_nv = get_int(js, "linear_num_value_heads", 96, base);
+            lin_kd = get_int(js, "linear_key_head_dim", 64, base);
+            lin_vd = get_int(js, "linear_value_head_dim", 32, base);
+            lin_conv = get_int(js, "linear_conv_kernel_dim", 4, base);
+            dory_m_hh = get_int(js, "linear_num_householder", 3, base);
+            dory_n_input = get_int(js, "n_input_layers", 14, base);
+            dory_n_recurrent = get_int(js, "n_recurrent_layers", 24, base);
+            dory_n_output = get_int(js, "n_output_layers", 14, base);
+            dory_gguf_num_loops = get_int(js, "n_recurrent_loops", 4, base);
+            dory_max_loops = get_int(js, "loop_conditioning_max_loops", 4, base);
+            dory_num_loops = std::max(1, std::min(dory_max_loops, 2));
+            dory_cond_dim = get_int(js, "loop_conditioning_hidden_size", 256, base);
+            dory_adapter_rank = get_int(js, "loop_adapter_rank", 256, base);
+            dory_input_mixing = get_bool(js, "loop_input_mixing", true, base);
+            auto lt = get_str_list(js, "layer_types", base);
+            dory_layer_pattern.clear();
+            layer_kind.assign((size_t)std::max(0, num_hidden_layers), LAYER_STD_TRANSFORMER);
+            n_lin_layers = 0; n_full_layers = 0; n_moe_only_layers = 0;
+            for (int li = 0; li < num_hidden_layers && li < (int)lt.size(); ++li) {
+                if (lt[li] == "linear_attention") {
+                    dory_layer_pattern.push_back('M');
+                    layer_kind[li] = LAYER_GDP;
+                    n_lin_layers++;
+                } else if (lt[li] == "full_attention") {
+                    dory_layer_pattern.push_back('*');
+                    layer_kind[li] = LAYER_ATTN_ONLY;
+                    n_full_layers++;
+                } else if (lt[li] == "moe") {
+                    dory_layer_pattern.push_back('E');
+                    layer_kind[li] = LAYER_MOE_ONLY;
+                    n_moe_only_layers++;
+                } else {
+                    dory_layer_pattern.push_back('-');
+                    layer_kind[li] = LAYER_MOE_ONLY;
+                }
+            }
+            int d_nexp = get_int(js, "num_routed_experts", num_experts, base);
+            if (n_moe_only_layers > 0 || d_nexp > 1) {
+                num_experts = d_nexp;
+                num_experts_per_tok = get_int(js, "num_experts_per_tok", 2, base);
+                moe_intermediate_size = get_int(js, "moe_intermediate_size", moe_intermediate_size, base);
+                moe_intermediate_raw = moe_intermediate_size;
+                dory_has_shared_expert = get_bool(js, "has_shared_expert", true, base);
+                shared_expert_intermediate_size = dory_has_shared_expert
+                    ? get_int(js, "shared_intermediate_size",
+                              get_int(js, "shared_expert_intermediate_size", intermediate_size, base), base)
+                    : 0;
+                if (shared_expert_intermediate_size <= 0) dory_has_shared_expert = false;
+                use_sigmoid_router = get_bool(js, "router_use_sigmoid", true, base);
+                norm_topk_prob = get_bool(js, "norm_topk_prob", true, base);
+                routed_scaling_factor = (float)get_double(js, "routed_scaling_factor", 1.0, base);
+                dory_router_norm_eps = (float)get_double(js, "router_norm_eps", 6.103515625e-5, base);
+                is_moe = (num_experts > 1 && moe_intermediate_size > 0);
+                moe_non_gated = is_moe;
+                if (is_moe) {
+                    intermediate_size = std::max(intermediate_size, std::max(shared_expert_intermediate_size, moe_intermediate_size));
+                }
+            }
+            supports_thinking = true;
         }
         if (model_type.find("qwen3_5") != std::string::npos) {
             one_plus_w_norm = true;

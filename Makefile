@@ -12,7 +12,9 @@ SPVS := $(BUILD)/gemv_s4_off.spv $(BUILD)/gemv_s4_gu_act.spv $(BUILD)/gemv_s2_of
         $(BUILD)/audio_dit_ops.spv $(BUILD)/vae_conv1d.spv $(BUILD)/dit_ops.spv $(BUILD)/vae_conv2d.spv $(BUILD)/vit_ops.spv \
         $(BUILD)/vae_qwen21.spv $(BUILD)/qwen21_dit_ops.spv \
         $(BUILD)/vae_flux2_down.spv $(BUILD)/flux3_dit_ops.spv \
-        $(BUILD)/mamba2_step.spv $(BUILD)/mamba2_batch.spv $(BUILD)/relu2_moe_ops.spv # [v2.3-nemotron]
+        $(BUILD)/mamba2_step.spv $(BUILD)/mamba2_batch.spv $(BUILD)/relu2_moe_ops.spv \
+        $(BUILD)/dory2_gdp_step.spv $(BUILD)/dory2_gdp_batch.spv $(BUILD)/dory2_loop_ops.spv \
+        $(BUILD)/dory2_moe_route.spv $(BUILD)/dory2_moe_gemm_s4.spv $(BUILD)/dory2_moe_gemm_s8.spv # [v2.8-dory2-moe-batch]
 
 all: $(BUILD)/orochi
 
@@ -78,6 +80,13 @@ test_qsa_256k: $(BUILD)/embedded_spv.hpp tests/test_qsa_256k.cpp src/engine/kv_v
 	$(CXX) -O2 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined -fno-omit-frame-pointer -I$(BUILD) -Isrc tests/test_qsa_256k.cpp -o $(BUILD)/test_qsa_256k -lpthread
 	./$(BUILD)/test_qsa_256k
 
+test_attn_gqa_step: $(BUILD)/embedded_spv.hpp tests/test_attn_gqa_step.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_attn_gqa_step.cpp -o $(BUILD)/test_attn_gqa_step $(LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_attn_gqa_step
+
+test_all: test_attn_gqa_step
+.PHONY: test_attn_gqa_step
+
 test_flux3_dit: $(BUILD)/embedded_spv.hpp src/dit_flux3_engine.hpp src/vae_flux2_2d.hpp tests/test_flux3_dit.cpp
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_flux3_dit.cpp -o $(BUILD)/test_flux3_dit $(LDFLAGS)
 	./$(BUILD)/test_flux3_dit
@@ -134,9 +143,32 @@ test_disconnect_abort: $(BUILD)/embedded_spv.hpp tests/test_disconnect_abort.cpp
 	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_disconnect_abort.cpp -o $(BUILD)/test_disconnect_abort $(LDFLAGS)
 	./$(BUILD)/test_disconnect_abort
 
-test_all: test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_disconnect_abort
+test_dory2_kernels: $(BUILD)/embedded_spv.hpp tests/test_dory2_kernels.cpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_dory2_kernels.cpp -o $(BUILD)/test_dory2_kernels $(LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_dory2_kernels
+
+test_dory2_engine: tests/test_dory2_engine.cpp src/model_config.hpp src/gguf_jit.hpp src/lora_jit.hpp src/server/chat_format.hpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_dory2_engine.cpp -o $(BUILD)/test_dory2_engine -lpthread
+	./$(BUILD)/test_dory2_engine
+
+test_dory2_steering: tests/test_dory2_steering.cpp src/server/dory2_steering.hpp | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -Isrc tests/test_dory2_steering.cpp -o $(BUILD)/test_dory2_steering -lpthread
+	./$(BUILD)/test_dory2_steering
+
+test_dory2_moe_parity: $(BUILD)/embedded_spv.hpp tests/test_dory2_moe_parity.cpp $(CORE_HDRS) | $(BUILD)
+	$(CXX) -O2 -g -std=c++17 $(ARCH_FLAGS) -pthread -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-function -I$(BUILD) -Isrc tests/test_dory2_moe_parity.cpp -o $(BUILD)/test_dory2_moe_parity $(LDFLAGS)
+
+test_dory2_moe_batch: $(BUILD)/embedded_spv.hpp tests/test_dory2_moe_batch.cpp $(CORE_HDRS) | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_dory2_moe_batch.cpp -o $(BUILD)/test_dory2_moe_batch $(LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_dory2_moe_batch
+
+test_allgpu_moe_step: $(BUILD)/embedded_spv.hpp tests/test_allgpu_moe_step.cpp $(CORE_HDRS) | $(BUILD)
+	$(CXX) $(TEST_ASAN_FLAGS) -I$(BUILD) -Isrc tests/test_allgpu_moe_step.cpp -o $(BUILD)/test_allgpu_moe_step $(LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=0 ./$(BUILD)/test_allgpu_moe_step
+
+test_all: test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_disconnect_abort test_dory2_kernels test_dory2_engine test_dory2_steering test_dory2_moe_batch test_allgpu_moe_step
 
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all windows verify test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_disconnect_abort test_all clean
+.PHONY: all windows verify test_agent_tools test_nemotron_chat test_utf8_chat_fixes test_lora_api test_qsa_256k test_flux3_dit test_vae_flux2 test_audio_dit test_image_dit test_iq_dequant test_universal_lora test_platform_unlock test_qwen21_dit test_qwen4_mtp test_vae_qwen21 test_vision_mmproj test_mamba2_nemotron test_v231_ckpt_cache test_disconnect_abort test_dory2_kernels test_dory2_engine test_dory2_steering test_dory2_moe_parity test_dory2_moe_batch test_allgpu_moe_step test_all clean

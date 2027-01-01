@@ -751,7 +751,12 @@ static inline std::string detect_lora_arch(const std::vector<std::string>& keys,
             k.find(".mlp.gate_proj") != std::string::npos ||
             k.find(".mlp.up_proj") != std::string::npos ||
             k.find(".mlp.down_proj") != std::string::npos ||
-            k.find(".linear_attn.in_proj_qkv") != std::string::npos) {
+            k.find(".linear_attn.in_proj_qkv") != std::string::npos ||
+            k.find(".mixer.out_proj") != std::string::npos ||
+            k.find(".mixer.z_proj") != std::string::npos ||
+            k.find(".mixer.up_proj") != std::string::npos ||
+            k.find(".mixer.down_proj") != std::string::npos ||
+            k.find(".loop_conditioning.") != std::string::npos) {
             has_llm = true;
         }
         if (k.find("lora_unet_down_blocks_") != std::string::npos ||
@@ -1005,6 +1010,26 @@ static inline std::string hf_to_gguf_tensor_name(const std::string& raw_base) {
                     if (tail == "mlp.shared_expert.down_proj") return bp + "ffn_down_shexp.weight";
                     if (tail == "self_attn.gate_proj")         return bp + "attn_gate.weight";
                     if (tail == "self_attn.qkv_proj")          return bp + "attn_qkv.weight";
+                    // [v2.4-dory2] NVIDIA-Nemotron-Labs-Dory2.0-4B LoRA targets
+                    if (tail == "mixer.q_proj")                return bp + "attn_q.weight";
+                    if (tail == "mixer.k_proj")                return bp + "attn_k.weight";
+                    if (tail == "mixer.v_proj")                return bp + "attn_v.weight";
+                    if (tail == "mixer.o_proj")                return bp + "attn_output.weight";
+                    if (tail == "mixer.z_proj")                return bp + "attn_gate.weight";
+                    if (tail == "mixer.a_proj")                return bp + "ssm_alpha.weight";
+                    if (tail == "mixer.b_proj")                return bp + "ssm_beta.weight";
+                    if (tail == "mixer.out_proj")              return bp + "ssm_out.weight";
+                    if (tail == "mixer.up_proj")               return bp + "ffn_up.weight";
+                    if (tail == "mixer.down_proj")             return bp + "ffn_down.weight";
+                    if (tail == "mixer.shared_expert.up_proj")   return bp + "ffn_up_shexp.weight";
+                    if (tail == "mixer.shared_expert.down_proj") return bp + "ffn_down_shexp.weight";
+                    if (tail == "mixer.router")                  return bp + "ffn_gate_inp.weight";
+                    if (tail == "loop_conditioning.gamma_head")   return bp + "loop_gamma.weight";
+                    if (tail == "loop_conditioning.beta_head")    return bp + "loop_beta.weight";
+                    if (tail == "loop_conditioning.gate_head")    return bp + "loop_gate.weight";
+                    if (tail == "loop_conditioning.adapter_gate") return bp + "loop_adapter_gate.weight";
+                    if (tail == "loop_conditioning.down_proj")    return bp + "loop_adapter_down.weight";
+                    if (tail == "loop_conditioning.up_proj")      return bp + "loop_adapter_up.weight";
                 }
             }
         }

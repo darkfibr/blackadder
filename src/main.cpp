@@ -242,11 +242,11 @@ int main(int argc, char** argv) {
         }
     }
     if (spec.empty()) {
-        printf("BLACKADDER v2.2 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
+        printf("BLACKADDER v2.8.0 (Based on 1picassoai/orochi · Pure C++17 + Vulkan 1.2 · AGPL-3.0 · 0%% CUDA · 0%% ROCm · 0%% Python)\n");
         printf("Usage:\n");
         printf("  %s probe [--gpu <idx>]\n", argv[0]);
         printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--max-tokens 256] [--temp 0.0] [--mmproj <mmproj.gguf> --image <img.jpg>] [--lora <path[:scale]>] [--gpu <idx>] [--mtp-draft N] [--no-mtp]\n", argv[0]); // [v2.0-vision]
-        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144] [--models-dir <dir>] [--loras-dir <dir>]\n", argv[0]);
+        printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--host 0.0.0.0] [--alias name] [--api-key key] [--ctx 6144] [--kv-vault] [--kv-vram-window 8192] [--models-dir <dir>] [--loras-dir <dir>]\n", argv[0]);
         printf("  %s [--host 0.0.0.0] [--port 8080] -m <model.gguf> [--ctx-size 32768] [--alias name] [--jinja] [...]\n", argv[0]);
         printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1] [--gpu <idx>]\n", argv[0]);
         printf("  %s compose --dit <acestep.gguf> --vae <vae.gguf> --te <qwen3-emb.gguf> --caption \"...\" [--lyrics \"...\"] [--duration 15] [--steps 8] [--seed 42] [--lora <path[:scale]>] [--gpu <idx>] -o out.wav\n", argv[0]); // [v2.0-audio]
@@ -274,6 +274,11 @@ int main(int argc, char** argv) {
     bool use_cache = true;
     bool default_think = false;
     bool has_cli_reasoning = false;
+    bool has_cli_think_budget = (std::getenv("OROCHI_THINK_BUDGET") != nullptr); // [v2.7-dory2-deploy]
+    int  default_think_budget = std::getenv("OROCHI_THINK_BUDGET") ? std::max(0, std::atoi(std::getenv("OROCHI_THINK_BUDGET"))) : 0; // [v2.6-dory2-steering]
+    bool has_cli_think_loop_exit = false;
+    bool default_think_loop_exit = false;
+    bool dory_auto_loops = (std::getenv("OROCHI_DORY_AUTO_LOOPS") != nullptr && std::atoi(std::getenv("OROCHI_DORY_AUTO_LOOPS")) != 0);
     bool ngram_spec = (std::getenv("OROCHI_NGRAM_SPEC") != nullptr && std::atoi(std::getenv("OROCHI_NGRAM_SPEC")) != 0);
     std::vector<std::string> lora_specs; // [v1.2-platform] repeatable --lora path[:scale]
     std::string dit_path, vae_path, te_path; // [v2.0-image]
@@ -317,6 +322,18 @@ int main(int argc, char** argv) {
             if (mtp_draft == 0) no_mtp = true;
         }
         else if (a == "--no-mtp") no_mtp = true; // [v1.2-mtp]
+        else if (a == "--dory-loops" && need_val(tmpv)) { setenv("OROCHI_DORY_LOOPS", tmpv.c_str(), 1); } // [v2.4-dory2]
+        else if (a == "--dory-kv-mode" && need_val(tmpv)) { setenv("OROCHI_DORY_KV_MODE", tmpv.c_str(), 1); } // [v2.4-dory2]
+        else if (a == "--dory-quant" && need_val(tmpv)) { setenv("OROCHI_DORY_QUANT", tmpv.c_str(), 1); } // [v2.4-dory2]
+        else if (a == "--dory-auto-loops") { dory_auto_loops = true; } // [v2.6-dory2-steering]
+        else if (a == "--kv-vault") { bouncer_opt.has_kv_vault = true; bouncer_opt.kv_vault = true; } // [v2.8-kv-vault]
+        else if (a == "--no-kv-vault") { bouncer_opt.has_kv_vault = true; bouncer_opt.kv_vault = false; } // [v2.8-kv-vault]
+        else if ((a == "--kv-vram-window" || a == "--kv-hot-limit") && need_val(tmpv)) {
+            bouncer_opt.kv_vram_window = std::max(1024, std::atoi(tmpv.c_str()));
+        } // [v2.8-kv-vault]
+        else if (a == "--think-budget" && need_val(tmpv)) { has_cli_think_budget = true; default_think_budget = std::max(0, std::atoi(tmpv.c_str())); } // [v2.6-dory2-steering]
+        else if (a == "--think-loop-exit") { has_cli_think_loop_exit = true; default_think_loop_exit = true; } // [v2.6-dory2-steering]
+        else if (a == "--no-think-loop-exit") { has_cli_think_loop_exit = true; default_think_loop_exit = false; } // [v2.6-dory2-steering]
         else if (a == "--no-cache") use_cache = false;
         else if (a == "--reasoning" && need_val(tmpv)) {
             has_cli_reasoning = true;
@@ -350,6 +367,32 @@ int main(int argc, char** argv) {
     if (bouncer_opt.has_reasoning && !has_cli_reasoning) {
         has_cli_reasoning = true;
         default_think = bouncer_opt.default_think;
+    }
+    if (bouncer_opt.reasoning_budget > 0 && !has_cli_think_budget) { // [v2.7-dory2-deploy]
+        default_think_budget = bouncer_opt.reasoning_budget;
+        has_cli_think_budget = true;
+    }
+    if (bouncer_opt.kv_vram_window > 0) { // [v2.8-kv-vault]
+        std::string w_str = std::to_string(bouncer_opt.kv_vram_window);
+#ifdef _WIN32
+        _putenv_s("OROCHI_KV_HOT_LIMIT", w_str.c_str());
+#else
+        setenv("OROCHI_KV_HOT_LIMIT", w_str.c_str(), 1);
+#endif
+        if (!bouncer_opt.has_kv_vault && !std::getenv("OROCHI_KV_VAULT")) {
+#ifdef _WIN32
+            _putenv_s("OROCHI_KV_VAULT", "1");
+#else
+            setenv("OROCHI_KV_VAULT", "1", 1);
+#endif
+        }
+    }
+    if (bouncer_opt.has_kv_vault) { // [v2.8-kv-vault]
+#ifdef _WIN32
+        _putenv_s("OROCHI_KV_VAULT", bouncer_opt.kv_vault ? "1" : "0");
+#else
+        setenv("OROCHI_KV_VAULT", bouncer_opt.kv_vault ? "1" : "0", 1);
+#endif
     }
     compat_ignored += bouncer_opt.compat_accepted;
     if (compat_ignored > 0) {
@@ -462,6 +505,11 @@ int main(int argc, char** argv) {
         scfg.default_pres_pen = pres_pen;
         scfg.has_default_think = has_cli_reasoning;
         scfg.default_think = default_think;
+        scfg.has_default_think_budget = has_cli_think_budget;           // [v2.7-dory2-deploy]
+        scfg.default_think_budget = default_think_budget;               // [v2.6-dory2-steering]
+        scfg.has_default_think_loop_exit = has_cli_think_loop_exit;     // [v2.6-dory2-steering]
+        scfg.default_think_loop_exit = default_think_loop_exit;         // [v2.6-dory2-steering]
+        scfg.dory_auto_loops = dory_auto_loops;                         // [v2.6-dory2-steering]
         scfg.initial_model_spec = spec;
         scfg.models_dir = models_dir;
         scfg.loras_dir = loras_dir;     // [v2.2-lora-api]
@@ -555,6 +603,20 @@ int main(int argc, char** argv) {
             eng.verify_batch(&last_id, 1, (int)ids.size() - 1, false, &nxt);
         else
             nxt = eng.step(last_id, (int)ids.size() - 1, false);
+    } else if (eng.model.cfg.is_dory2) {
+        int n_pf = (int)ids.size() - 1;
+        int batch_end = eng.kv_vault.active ? std::max(0, n_pf - 64) : n_pf;
+        if (batch_end > 0) eng.prefill_dory2(ids.data(), batch_end, 0, nullptr);
+        if (batch_end < n_pf) {
+            if (eng.kv_vault.has_vault_pages()) {
+                for (int off = batch_end; off < n_pf; ++off) eng.step(ids[off], off, true);
+                eng.kv_vault.fresh_decode_tokens = 0u;
+                eng.kv_vault.decode_ticks_since_recall = 0u;
+            } else {
+                eng.prefill_dory2(ids.data() + batch_end, n_pf - batch_end, batch_end, nullptr);
+            }
+        }
+        nxt = eng.step(ids.back(), (int)ids.size() - 1, false);
     } else if (eng.model.cfg.is_moe) {
         int BMAX = orochi::DenseVulkanEngine::MAX_MOE_PREFILL_B;
         int n_pf = (int)ids.size() - 1;

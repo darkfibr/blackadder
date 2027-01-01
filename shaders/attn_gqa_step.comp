@@ -5,7 +5,7 @@
 
 // OROCHI Model-Agnostic GQA-Batched Split-KV 4-bit S4 Flash-Decoding (Pure Vulkan 1.2, 0% CUDA!)
 // Requires Wave32 (RequiredSubgroupSize=32 + REQUIRE_FULL_SUBGROUPS_BIT_EXT).
-// No OpCapability Float16: uses exact pure-FP32 IEEE-754 magic nibble decode (0x4B000000u - 8388616.0).
+// No OpCapability Float16: uses exact pure-FP32 single-cycle v_cvt_f32_ubyte0..3 S8/S4 decode.
 // Dispatch:
 //   phase 0: grid=(n_q + n_kv, 1, 1) x 128        -> Q/K/V norm + RoPE + 4-bit S4 KV write
 //   phase 1: grid=(n_kv * g_chunks, n_splits, 1) x 128
@@ -83,16 +83,6 @@ float sum16(float v) {
     return v;
 }
 
-// Exact pure-FP32 nibble decode: 2^23 + n - (2^23 + 8) = n - 8 in [-8..+7], zero rounding error, no Float16 capability needed.
-vec4 dec4(uint hw) {
-    return vec4(
-        uintBitsToFloat(0x4B000000u | ( hw         & 0xFu)) - 8388616.0,
-        uintBitsToFloat(0x4B000000u | ((hw >>  4u) & 0xFu)) - 8388616.0,
-        uintBitsToFloat(0x4B000000u | ((hw >>  8u) & 0xFu)) - 8388616.0,
-        uintBitsToFloat(0x4B000000u | ((hw >> 12u) & 0xFu)) - 8388616.0
-    );
-}
-
 // Exact signed 8-bit KV decode (Q8_K32, flags bit 9): 4 signed int8 channels packed per uint32.
 vec4 dec4_i8(uint w) {
     int iw = int(w);
@@ -102,6 +92,30 @@ vec4 dec4_i8(uint w) {
         float(bitfieldExtract(iw, 16, 8)),
         float(bitfieldExtract(iw, 24, 8))
     );
+}
+
+// Exact unsigned 8-bit decode via single-cycle v_cvt_f32_ubyte0..3 (4 channels per uint32).
+// Used for S8 (w ^ 0x80808080u, absorbed bias -128.0) and swizzled S4 nibbles (w & 0x0F0F0F0Fu, bias -8.0).
+vec4 dec4_u8(uint w) {
+    return vec4(
+        float( w         & 0xFFu),
+        float((w >>  8u) & 0xFFu),
+        float((w >> 16u) & 0xFFu),
+        float( w >> 24u         )
+    );
+}
+
+
+float dot8_bias(vec4 ka, vec4 qa, vec4 kb, vec4 qb, float bias) {
+    float d = fma(ka.x, qa.x, bias);
+    d = fma(ka.y, qa.y, d);
+    d = fma(ka.z, qa.z, d);
+    d = fma(ka.w, qa.w, d);
+    d = fma(kb.x, qb.x, d);
+    d = fma(kb.y, qb.y, d);
+    d = fma(kb.z, qb.z, d);
+    d = fma(kb.w, qb.w, d);
+    return d;
 }
 
 void main() {
@@ -269,23 +283,31 @@ void main() {
         uint eff_recall = (pc.win_len > 0u) ? 0u : pc.recall_len;
         uint eff_hot    = (pc.win_len > 0u) ? total_t : pc.hot_len;
 
-        // Fast v15-derived D==128 path: 16-lane half-warp, 4 heads/half-warp sharing decoded K/V,
-        // 4-token unrolled online softmax (1 rescale/4 tok), pure FP32 Q*K + magic nibble decode!
+        // RDNA2/RDNA3 Turbo D==128 path (S8 b64/uvec2 + S4 swizzled ubyte):
+        //   - Single-cycle v_cvt_f32_ubyte0..3 decode (S8 xor 0x80808080u; S4 even/odd nibble swizzle)
+        //   - Shift-only bounds, additive stride induction, shift-unpack FP16 scales
+        //   - Split kwa/kwb + staggered V (keeps VGPRs=128, Pre-Sched=121, 8 waves/SIMD, 0 spills)
+        //   - Wave-uniform 3-head fast path for G<=3 / G%4<=3 (Dory2-24B G=3: 0 wasted 4th-head VALU)
+        //   - Triple-LDS cross-warp merge (1 barrier for G<=3 vs 8 in baseline)
         if (D == 128u) {
             uint g_chunks    = (G + 15u) >> 4u;
             uint kvh         = blk / g_chunks;
             uint g_chunk     = blk % g_chunks;
             uint g_rem       = G - g_chunk * 16u;
-            uint warps_per_g = (g_rem <= 4u) ? 4u : ((g_rem <= 8u) ? 2u : 1u);
-            uint h_grp       = warp / warps_per_g;
-            uint w_t         = warp % warps_per_g;
-            uint n_hw        = warps_per_g << 1u;
+            uint log2_wpg    = (g_rem <= 4u) ? 2u : ((g_rem <= 8u) ? 1u : 0u);
+            uint warps_per_g = 1u << log2_wpg;
+            uint h_grp       = warp >> log2_wpg;
+            uint w_t         = warp & (warps_per_g - 1u);
+            uint log2_nhw    = log2_wpg + 1u;
+            uint n_hw        = 1u << log2_nhw;
             uint half_w      = lane >> 4u;
             uint l16         = lane & 15u;
             uint hw_id       = (w_t << 1u) + half_w;
             uint h0          = g_chunk * 16u + h_grp * 4u;
             uint qh0         = kvh * G + h0;
             uint ob          = l16 << 3u;
+
+            if (warps_per_g == 1u && h0 >= G) return;
 
             #define LDF_G(h, o) (((h0 + (h)) < G) ? (vec4( \
                 q_rot[(qh0 + (h)) * 128u + ob + (o) + 0u], q_rot[(qh0 + (h)) * 128u + ob + (o) + 1u], \
@@ -296,53 +318,97 @@ void main() {
             vec4 q3a = LDF_G(3u, 0u), q3b = LDF_G(3u, 4u);
             #undef LDF_G
 
+            if (!kv_s8) {
+                vec4 t;
+                t = vec4(q0a.x, q0a.z, q0b.x, q0b.z); q0b = vec4(q0a.y, q0a.w, q0b.y, q0b.w); q0a = t;
+                t = vec4(q1a.x, q1a.z, q1b.x, q1b.z); q1b = vec4(q1a.y, q1a.w, q1b.y, q1b.w); q1a = t;
+                t = vec4(q2a.x, q2a.z, q2b.x, q2b.z); q2b = vec4(q2a.y, q2a.w, q2b.y, q2b.w); q2a = t;
+                t = vec4(q3a.x, q3a.z, q3b.x, q3b.z); q3b = vec4(q3a.y, q3a.w, q3b.y, q3b.w); q3a = t;
+            }
             vec4 o0a = vec4(0.0), o0b = vec4(0.0), o1a = vec4(0.0), o1b = vec4(0.0);
             vec4 o2a = vec4(0.0), o2b = vec4(0.0), o3a = vec4(0.0), o3b = vec4(0.0);
             vec4 mm = vec4(-1e30), ll = vec4(0.0);
 
             uint sc_w   = l16 >> 3u;
-            bool sc_hi  = (((l16 >> 2u) & 1u) != 0u);
+            uint sc_sh  = ((l16 >> 2u) & 1u) << 4u;
             uint kv_str = kv_s8 ? 34u : 18u;
             uint base_h = pc.kv_base_u32 + kvh * pc.max_slots * kv_str;
+            bool has_h3 = ((h0 + 3u) < G);
 
-            #define KDF(kw, ks, sv) { \
-                vec4 ka = dec4(kw), kb = dec4((kw) >> 16u); \
-                vec2 kp = unpackHalf2x16(ks); \
-                float c = sc_hi ? kp.y : kp.x; \
-                sv = vec4(sum16((dot(ka, q0a) + dot(kb, q0b)) * c), sum16((dot(ka, q1a) + dot(kb, q1b)) * c), \
-                          sum16((dot(ka, q2a) + dot(kb, q2b)) * c), sum16((dot(ka, q3a) + dot(kb, q3b)) * c)); \
+            #define DOT4_ADD(v, q, acc) fma((v).w, (q).w, fma((v).z, (q).z, fma((v).y, (q).y, fma((v).x, (q).x, (acc)))))
+            #define KDF8_4(kwa, kwb, ks, sv) { \
+                vec4 ka = dec4_u8((kwa) ^ 0x80808080u) - vec4(128.0); \
+                vec4 a = vec4(DOT4_ADD(ka, q0a, 0.0), DOT4_ADD(ka, q1a, 0.0), \
+                              DOT4_ADD(ka, q2a, 0.0), DOT4_ADD(ka, q3a, 0.0)); \
+                vec4 kb = dec4_u8((kwb) ^ 0x80808080u) - vec4(128.0); \
+                a = vec4(DOT4_ADD(kb, q0b, a.x), DOT4_ADD(kb, q1b, a.y), \
+                         DOT4_ADD(kb, q2b, a.z), DOT4_ADD(kb, q3b, a.w)); \
+                float c = unpackHalf2x16((ks) >> sc_sh).x; \
+                sv = vec4(sum16(a.x * c), sum16(a.y * c), sum16(a.z * c), sum16(a.w * c)); \
             }
-            #define VAF(vw, vs, pp) { \
-                vec2 vp = unpackHalf2x16(vs); \
-                vec4 pv = (pp) * (sc_hi ? vp.y : vp.x); \
-                vec4 va = dec4(vw), vb = dec4((vw) >> 16u); \
-                o0a = fma(vec4(pv.x), va, o0a); o0b = fma(vec4(pv.x), vb, o0b); \
-                o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
-                o2a = fma(vec4(pv.z), va, o2a); o2b = fma(vec4(pv.z), vb, o2b); \
-                o3a = fma(vec4(pv.w), va, o3a); o3b = fma(vec4(pv.w), vb, o3b); \
+            #define VAF8_4(vwa, vwb, vs, pp) { \
+                vec4 pv = (pp) * unpackHalf2x16((vs) >> sc_sh).x; \
+                vec4 va = dec4_u8((vwa) ^ 0x80808080u) - vec4(128.0); \
+                o0a = fma(vec4(pv.x), va, o0a); o1a = fma(vec4(pv.y), va, o1a); \
+                o2a = fma(vec4(pv.z), va, o2a); o3a = fma(vec4(pv.w), va, o3a); \
+                vec4 vb = dec4_u8((vwb) ^ 0x80808080u) - vec4(128.0); \
+                o0b = fma(vec4(pv.x), vb, o0b); o1b = fma(vec4(pv.y), vb, o1b); \
+                o2b = fma(vec4(pv.z), vb, o2b); o3b = fma(vec4(pv.w), vb, o3b); \
             }
-            #define KDF8(kwa, kwb, ks, sv) { \
-                vec4 ka = dec4_i8(kwa), kb = dec4_i8(kwb); \
-                vec2 kp = unpackHalf2x16(ks); \
-                float c = sc_hi ? kp.y : kp.x; \
-                sv = vec4(sum16((dot(ka, q0a) + dot(kb, q0b)) * c), sum16((dot(ka, q1a) + dot(kb, q1b)) * c), \
-                          sum16((dot(ka, q2a) + dot(kb, q2b)) * c), sum16((dot(ka, q3a) + dot(kb, q3b)) * c)); \
+            #define KDF4_4(kw, ks, sv) { \
+                vec4 ka = dec4_u8((kw) & 0x0F0F0F0Fu) - vec4(8.0); \
+                vec4 a = vec4(DOT4_ADD(ka, q0a, 0.0), DOT4_ADD(ka, q1a, 0.0), \
+                              DOT4_ADD(ka, q2a, 0.0), DOT4_ADD(ka, q3a, 0.0)); \
+                vec4 kb = dec4_u8(((kw) >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); \
+                a = vec4(DOT4_ADD(kb, q0b, a.x), DOT4_ADD(kb, q1b, a.y), \
+                         DOT4_ADD(kb, q2b, a.z), DOT4_ADD(kb, q3b, a.w)); \
+                float c = unpackHalf2x16((ks) >> sc_sh).x; \
+                sv = vec4(sum16(a.x * c), sum16(a.y * c), sum16(a.z * c), sum16(a.w * c)); \
             }
-            #define VAF8(vwa, vwb, vs, pp) { \
-                vec2 vp = unpackHalf2x16(vs); \
-                vec4 pv = (pp) * (sc_hi ? vp.y : vp.x); \
-                vec4 va = dec4_i8(vwa), vb = dec4_i8(vwb); \
-                o0a = fma(vec4(pv.x), va, o0a); o0b = fma(vec4(pv.x), vb, o0b); \
-                o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
-                o2a = fma(vec4(pv.z), va, o2a); o2b = fma(vec4(pv.z), vb, o2b); \
-                o3a = fma(vec4(pv.w), va, o3a); o3b = fma(vec4(pv.w), vb, o3b); \
+            #define VAF4_4(vw, vs, pp) { \
+                vec4 pv = (pp) * unpackHalf2x16((vs) >> sc_sh).x; \
+                vec4 va = dec4_u8((vw) & 0x0F0F0F0Fu) - vec4(8.0); \
+                o0a = fma(vec4(pv.x), va, o0a); o1a = fma(vec4(pv.y), va, o1a); \
+                o2a = fma(vec4(pv.z), va, o2a); o3a = fma(vec4(pv.w), va, o3a); \
+                vec4 vb = dec4_u8(((vw) >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); \
+                o0b = fma(vec4(pv.x), vb, o0b); o1b = fma(vec4(pv.y), vb, o1b); \
+                o2b = fma(vec4(pv.z), vb, o2b); o3b = fma(vec4(pv.w), vb, o3b); \
             }
 
-            // Two contiguous physical ranges:
-            //   win_len > 0: SWA ring window [t_abs_start + t_start .. + split_len) wrapped mod max_slots
-            //   win_len == 0: hot [0..eff_hot-1] + KvVault recalled [recall_base..]
+            #define KDF8_3(kwa, kwb, ks, sv) { \
+                vec4 ka = dec4_u8((kwa) ^ 0x80808080u) - vec4(128.0); \
+                vec4 kb = dec4_u8((kwb) ^ 0x80808080u) - vec4(128.0); \
+                float c = unpackHalf2x16((ks) >> sc_sh).x; \
+                sv = vec3(sum16((dot(ka, q0a) + dot(kb, q0b)) * c), \
+                          sum16((dot(ka, q1a) + dot(kb, q1b)) * c), \
+                          sum16((dot(ka, q2a) + dot(kb, q2b)) * c)); \
+            }
+            #define VAF8_3(vwa, vwb, vs, pp) { \
+                vec3 pv = (pp) * unpackHalf2x16((vs) >> sc_sh).x; \
+                vec4 va = dec4_u8((vwa) ^ 0x80808080u) - vec4(128.0); \
+                o0a = fma(vec4(pv.x), va, o0a); o1a = fma(vec4(pv.y), va, o1a); o2a = fma(vec4(pv.z), va, o2a); \
+                vec4 vb = dec4_u8((vwb) ^ 0x80808080u) - vec4(128.0); \
+                o0b = fma(vec4(pv.x), vb, o0b); o1b = fma(vec4(pv.y), vb, o1b); o2b = fma(vec4(pv.z), vb, o2b); \
+            }
+            #define KDF4_3(kw, ks, sv) { \
+                vec4 ka = dec4_u8((kw) & 0x0F0F0F0Fu) - vec4(8.0); \
+                vec4 kb = dec4_u8(((kw) >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); \
+                float c = unpackHalf2x16((ks) >> sc_sh).x; \
+                sv = vec3(sum16((dot(ka, q0a) + dot(kb, q0b)) * c), \
+                          sum16((dot(ka, q1a) + dot(kb, q1b)) * c), \
+                          sum16((dot(ka, q2a) + dot(kb, q2b)) * c)); \
+            }
+            #define VAF4_3(vw, vs, pp) { \
+                vec3 pv = (pp) * unpackHalf2x16((vs) >> sc_sh).x; \
+                vec4 va = dec4_u8((vw) & 0x0F0F0F0Fu) - vec4(8.0); \
+                o0a = fma(vec4(pv.x), va, o0a); o1a = fma(vec4(pv.y), va, o1a); o2a = fma(vec4(pv.z), va, o2a); \
+                vec4 vb = dec4_u8(((vw) >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); \
+                o0b = fma(vec4(pv.x), vb, o0b); o1b = fma(vec4(pv.y), vb, o1b); o2b = fma(vec4(pv.z), vb, o2b); \
+            }
+
             uint t_abs_start = (pc.win_len > 0u && (pc.pos + 1u) > pc.win_len) ? (pc.pos + 1u - pc.win_len) : 0u;
             uint split_len   = t_end - t_start;
+            uint step4       = n_hw << 2u;
             for (uint seg = 0u; seg < 2u; ++seg) {
                 uint seg_s = 0u, seg_e = 0u;
                 if (pc.win_len > 0u) {
@@ -360,115 +426,191 @@ void main() {
                 if (seg_s >= seg_e) continue;
 
                 uint seg_len = seg_e - seg_s;
-                uint n_full  = seg_len / (n_hw << 2u);
-                uint step4   = n_hw << 2u;
+                uint n_full  = seg_len >> (log2_nhw + 2u);
                 if (kv_s8) {
-                    uint l16_2 = l16 << 1u;
-                    for (uint it = 0u; it < n_full; ++it) {
-                        uint t   = seg_s + it * step4 + (hw_id << 2u);
-                        uint kb0 = base_h + t * 34u, kb1 = kb0 + 34u, kb2 = kb0 + 68u, kb3 = kb0 + 102u;
-                        uint kwa0 = k_cache[kb0 + l16_2], kwb0 = k_cache[kb0 + l16_2 + 1u], ks0 = k_cache[kb0 + 32u + sc_w];
-                        uint kwa1 = k_cache[kb1 + l16_2], kwb1 = k_cache[kb1 + l16_2 + 1u], ks1 = k_cache[kb1 + 32u + sc_w];
-                        uint kwa2 = k_cache[kb2 + l16_2], kwb2 = k_cache[kb2 + l16_2 + 1u], ks2 = k_cache[kb2 + 32u + sc_w];
-                        uint kwa3 = k_cache[kb3 + l16_2], kwb3 = k_cache[kb3 + l16_2 + 1u], ks3 = k_cache[kb3 + 32u + sc_w];
-                        uint vwa0 = v_cache[kb0 + l16_2], vwb0 = v_cache[kb0 + l16_2 + 1u], vs0 = v_cache[kb0 + 32u + sc_w];
-                        uint vwa1 = v_cache[kb1 + l16_2], vwb1 = v_cache[kb1 + l16_2 + 1u], vs1 = v_cache[kb1 + 32u + sc_w];
-                        uint vwa2 = v_cache[kb2 + l16_2], vwb2 = v_cache[kb2 + l16_2 + 1u], vs2 = v_cache[kb2 + 32u + sc_w];
-                        uint vwa3 = v_cache[kb3 + l16_2], vwb3 = v_cache[kb3 + l16_2 + 1u], vs3 = v_cache[kb3 + 32u + sc_w];
-                        vec4 s0, s1, s2, s3;
-                        KDF8(kwa0, kwb0, ks0, s0); KDF8(kwa1, kwb1, ks1, s1); KDF8(kwa2, kwb2, ks2, s2); KDF8(kwa3, kwb3, ks3, s3);
-                        vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
-                        vec4 al = exp2(mm - mn);
-                        mm = mn;
-                        ll *= al;
-                        o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
-                        o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
-                        vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
-                        ll += p0 + p1 + p2 + p3;
-                        VAF8(vwa0, vwb0, vs0, p0); VAF8(vwa1, vwb1, vs1, p1); VAF8(vwa2, vwb2, vs2, p2); VAF8(vwa3, vwb3, vs3, p3);
-                    }
-                    uint t_tail0    = seg_s + n_full * step4;
-                    uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) / n_hw;
-                    for (uint ti = 0u; ti < tail_iters; ++ti) {
-                        uint t   = t_tail0 + ti * n_hw + hw_id;
-                        bool tv  = (t < seg_e);
-                        uint kb  = base_h + (tv ? t : seg_s) * 34u;
-                        uint kwa = tv ? k_cache[kb + l16_2] : 0u;
-                        uint kwb = tv ? k_cache[kb + l16_2 + 1u] : 0u;
-                        uint ks  = tv ? k_cache[kb + 32u + sc_w] : 0u;
-                        uint vwa = tv ? v_cache[kb + l16_2] : 0u;
-                        uint vwb = tv ? v_cache[kb + l16_2 + 1u] : 0u;
-                        uint vs  = tv ? v_cache[kb + 32u + sc_w] : 0u;
-                        vec4 s;
-                        KDF8(kwa, kwb, ks, s);
-                        if (tv) {
-                            vec4 mn = max(mm, s);
+                    uint l16_2   = l16 << 1u;
+                    uint kb_step = step4 * 34u;
+                    uint kb_base = base_h + (seg_s + (hw_id << 2u)) * 34u;
+                    uint kb_d    = kb_base + l16_2;
+                    uint kb_s    = kb_base + 32u + sc_w;
+                    if (has_h3) {
+                        for (uint it = 0u; it < n_full; ++it) {
+                            uint kwa0 = k_cache[kb_d],        kwb0 = k_cache[kb_d + 1u],   ks0 = k_cache[kb_s];
+                            uint kwa1 = k_cache[kb_d + 34u],  kwb1 = k_cache[kb_d + 35u],  ks1 = k_cache[kb_s + 34u];
+                            uint kwa2 = k_cache[kb_d + 68u],  kwb2 = k_cache[kb_d + 69u],  ks2 = k_cache[kb_s + 68u];
+                            uint kwa3 = k_cache[kb_d + 102u], kwb3 = k_cache[kb_d + 103u], ks3 = k_cache[kb_s + 102u];
+                            uint vwa0 = v_cache[kb_d],        vwb0 = v_cache[kb_d + 1u],   vs0 = v_cache[kb_s];
+                            uint vwa1 = v_cache[kb_d + 34u],  vwb1 = v_cache[kb_d + 35u],  vs1 = v_cache[kb_s + 34u];
+                            vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+                            { vec4 kv = dec4_u8(kwa0 ^ 0x80808080u) - vec4(128.0); s0 = vec4(DOT4_ADD(kv,q0a,s0.x), DOT4_ADD(kv,q1a,s0.y), DOT4_ADD(kv,q2a,s0.z), DOT4_ADD(kv,q3a,s0.w)); }
+                            { vec4 kv = dec4_u8(kwa1 ^ 0x80808080u) - vec4(128.0); s1 = vec4(DOT4_ADD(kv,q0a,s1.x), DOT4_ADD(kv,q1a,s1.y), DOT4_ADD(kv,q2a,s1.z), DOT4_ADD(kv,q3a,s1.w)); }
+                            { vec4 kv = dec4_u8(kwa2 ^ 0x80808080u) - vec4(128.0); s2 = vec4(DOT4_ADD(kv,q0a,s2.x), DOT4_ADD(kv,q1a,s2.y), DOT4_ADD(kv,q2a,s2.z), DOT4_ADD(kv,q3a,s2.w)); }
+                            { vec4 kv = dec4_u8(kwa3 ^ 0x80808080u) - vec4(128.0); s3 = vec4(DOT4_ADD(kv,q0a,s3.x), DOT4_ADD(kv,q1a,s3.y), DOT4_ADD(kv,q2a,s3.z), DOT4_ADD(kv,q3a,s3.w)); }
+                            { vec4 kv = dec4_u8(kwb0 ^ 0x80808080u) - vec4(128.0); float c = unpackHalf2x16(ks0 >> sc_sh).x; s0 = vec4(sum16(DOT4_ADD(kv,q0b,s0.x)*c), sum16(DOT4_ADD(kv,q1b,s0.y)*c), sum16(DOT4_ADD(kv,q2b,s0.z)*c), sum16(DOT4_ADD(kv,q3b,s0.w)*c)); }
+                            { vec4 kv = dec4_u8(kwb1 ^ 0x80808080u) - vec4(128.0); float c = unpackHalf2x16(ks1 >> sc_sh).x; s1 = vec4(sum16(DOT4_ADD(kv,q0b,s1.x)*c), sum16(DOT4_ADD(kv,q1b,s1.y)*c), sum16(DOT4_ADD(kv,q2b,s1.z)*c), sum16(DOT4_ADD(kv,q3b,s1.w)*c)); }
+                            { vec4 kv = dec4_u8(kwb2 ^ 0x80808080u) - vec4(128.0); float c = unpackHalf2x16(ks2 >> sc_sh).x; s2 = vec4(sum16(DOT4_ADD(kv,q0b,s2.x)*c), sum16(DOT4_ADD(kv,q1b,s2.y)*c), sum16(DOT4_ADD(kv,q2b,s2.z)*c), sum16(DOT4_ADD(kv,q3b,s2.w)*c)); }
+                            { vec4 kv = dec4_u8(kwb3 ^ 0x80808080u) - vec4(128.0); float c = unpackHalf2x16(ks3 >> sc_sh).x; s3 = vec4(sum16(DOT4_ADD(kv,q0b,s3.x)*c), sum16(DOT4_ADD(kv,q1b,s3.y)*c), sum16(DOT4_ADD(kv,q2b,s3.z)*c), sum16(DOT4_ADD(kv,q3b,s3.w)*c)); }
+                            vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
                             vec4 al = exp2(mm - mn);
-                            vec4 p  = exp2(s - mn);
                             mm = mn;
-                            ll = ll * al + p;
+                            ll *= al;
                             o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
                             o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
-                            VAF8(vwa, vwb, vs, p);
+                            vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
+                            ll += p0 + p1 + p2 + p3;
+                            uint vwa2 = v_cache[kb_d + 68u],  vwb2 = v_cache[kb_d + 69u],  vs2 = v_cache[kb_s + 68u];
+                            uint vwa3 = v_cache[kb_d + 102u], vwb3 = v_cache[kb_d + 103u], vs3 = v_cache[kb_s + 102u];
+                            kb_d += kb_step; kb_s += kb_step;
+                            VAF8_4(vwa0, vwb0, vs0, p0); VAF8_4(vwa1, vwb1, vs1, p1);
+                            VAF8_4(vwa2, vwb2, vs2, p2); VAF8_4(vwa3, vwb3, vs3, p3);
+                        }
+                    } else {
+                        for (uint it = 0u; it < n_full; ++it) {
+                            uint kwa0 = k_cache[kb_d],        kwb0 = k_cache[kb_d + 1u],   ks0 = k_cache[kb_s];
+                            uint kwa1 = k_cache[kb_d + 34u],  kwb1 = k_cache[kb_d + 35u],  ks1 = k_cache[kb_s + 34u];
+                            uint kwa2 = k_cache[kb_d + 68u],  kwb2 = k_cache[kb_d + 69u],  ks2 = k_cache[kb_s + 68u];
+                            uint kwa3 = k_cache[kb_d + 102u], kwb3 = k_cache[kb_d + 103u], ks3 = k_cache[kb_s + 102u];
+                            uint vwa0 = v_cache[kb_d],        vwb0 = v_cache[kb_d + 1u],   vs0 = v_cache[kb_s];
+                            uint vwa1 = v_cache[kb_d + 34u],  vwb1 = v_cache[kb_d + 35u],  vs1 = v_cache[kb_s + 34u];
+                            uint vwa2 = v_cache[kb_d + 68u],  vwb2 = v_cache[kb_d + 69u],  vs2 = v_cache[kb_s + 68u];
+                            uint vwa3 = v_cache[kb_d + 102u], vwb3 = v_cache[kb_d + 103u], vs3 = v_cache[kb_s + 102u];
+                            kb_d += kb_step; kb_s += kb_step;
+                            vec3 s0, s1, s2, s3;
+                            KDF8_3(kwa0, kwb0, ks0, s0); KDF8_3(kwa1, kwb1, ks1, s1);
+                            KDF8_3(kwa2, kwb2, ks2, s2); KDF8_3(kwa3, kwb3, ks3, s3);
+                            vec3 mn = max(mm.xyz, max(max(s0, s1), max(s2, s3)));
+                            vec3 al = exp2(mm.xyz - mn);
+                            mm.xyz = mn;
+                            ll.xyz *= al;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y; o2a *= al.z; o2b *= al.z;
+                            vec3 p0 = exp2(s0 - mn), p1 = exp2(s1 - mn), p2 = exp2(s2 - mn), p3 = exp2(s3 - mn);
+                            ll.xyz += p0 + p1 + p2 + p3;
+                            VAF8_3(vwa0, vwb0, vs0, p0); VAF8_3(vwa1, vwb1, vs1, p1);
+                            VAF8_3(vwa2, vwb2, vs2, p2); VAF8_3(vwa3, vwb3, vs3, p3);
+                        }
+                    }
+                    uint l16_2_t    = l16 << 1u;
+                    uint t_tail0    = seg_s + (n_full << (log2_nhw + 2u));
+                    uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) >> log2_nhw;
+                    for (uint ti = 0u; ti < tail_iters; ++ti) {
+                        uint t   = t_tail0 + (ti << log2_nhw) + hw_id;
+                        bool tv  = (t < seg_e);
+                        uint kb  = base_h + (tv ? t : seg_s) * 34u;
+                        uint kwa = tv ? k_cache[kb + l16_2_t] : 0u;
+                        uint kwb = tv ? k_cache[kb + l16_2_t + 1u] : 0u;
+                        uint ks  = tv ? k_cache[kb + 32u + sc_w] : 0u;
+                        vec4 s;
+                        KDF8_4(kwa, kwb, ks, s);
+                        if (tv) {
+                            uint vwa = v_cache[kb + l16_2_t], vwb = v_cache[kb + l16_2_t + 1u], vs = v_cache[kb + 32u + sc_w];
+                            vec4 mn = max(mm, s), al = exp2(mm - mn), p = exp2(s - mn);
+                            mm = mn; ll = ll * al + p;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                            o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
+                            VAF8_4(vwa, vwb, vs, p);
                         }
                     }
                 } else {
-                    for (uint it = 0u; it < n_full; ++it) {
-                        uint t   = seg_s + it * step4 + (hw_id << 2u);
-                        uint kb0 = base_h + t * 18u, kb1 = kb0 + 18u, kb2 = kb0 + 36u, kb3 = kb0 + 54u;
-                        uint kw0 = k_cache[kb0 + l16], ks0 = k_cache[kb0 + 16u + sc_w];
-                        uint kw1 = k_cache[kb1 + l16], ks1 = k_cache[kb1 + 16u + sc_w];
-                        uint kw2 = k_cache[kb2 + l16], ks2 = k_cache[kb2 + 16u + sc_w];
-                        uint kw3 = k_cache[kb3 + l16], ks3 = k_cache[kb3 + 16u + sc_w];
-                        uint vw0 = v_cache[kb0 + l16], vs0 = v_cache[kb0 + 16u + sc_w];
-                        uint vw1 = v_cache[kb1 + l16], vs1 = v_cache[kb1 + 16u + sc_w];
-                        uint vw2 = v_cache[kb2 + l16], vs2 = v_cache[kb2 + 16u + sc_w];
-                        uint vw3 = v_cache[kb3 + l16], vs3 = v_cache[kb3 + 16u + sc_w];
-                        vec4 s0, s1, s2, s3;
-                        KDF(kw0, ks0, s0); KDF(kw1, ks1, s1); KDF(kw2, ks2, s2); KDF(kw3, ks3, s3);
-                        vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
-                        vec4 al = exp2(mm - mn);
-                        mm = mn;
-                        ll *= al;
-                        o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
-                        o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
-                        vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
-                        ll += p0 + p1 + p2 + p3;
-                        VAF(vw0, vs0, p0); VAF(vw1, vs1, p1); VAF(vw2, vs2, p2); VAF(vw3, vs3, p3);
+                    uint kb_step = step4 * 18u;
+                    uint kb_base = base_h + (seg_s + (hw_id << 2u)) * 18u;
+                    uint kb_d    = kb_base + l16;
+                    uint kb_s    = kb_base + 16u + sc_w;
+                    if (has_h3) {
+                        for (uint it = 0u; it < n_full; ++it) {
+                            uint kw0 = k_cache[kb_d],       ks0 = k_cache[kb_s];
+                            uint kw1 = k_cache[kb_d + 18u], ks1 = k_cache[kb_s + 18u];
+                            uint kw2 = k_cache[kb_d + 36u], ks2 = k_cache[kb_s + 36u];
+                            uint kw3 = k_cache[kb_d + 54u], ks3 = k_cache[kb_s + 54u];
+                            vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+                            { vec4 kv = dec4_u8(kw0 & 0x0F0F0F0Fu) - vec4(8.0); s0 = vec4(DOT4_ADD(kv,q0a,s0.x), DOT4_ADD(kv,q1a,s0.y), DOT4_ADD(kv,q2a,s0.z), DOT4_ADD(kv,q3a,s0.w)); }
+                            { vec4 kv = dec4_u8(kw1 & 0x0F0F0F0Fu) - vec4(8.0); s1 = vec4(DOT4_ADD(kv,q0a,s1.x), DOT4_ADD(kv,q1a,s1.y), DOT4_ADD(kv,q2a,s1.z), DOT4_ADD(kv,q3a,s1.w)); }
+                            { vec4 kv = dec4_u8(kw2 & 0x0F0F0F0Fu) - vec4(8.0); s2 = vec4(DOT4_ADD(kv,q0a,s2.x), DOT4_ADD(kv,q1a,s2.y), DOT4_ADD(kv,q2a,s2.z), DOT4_ADD(kv,q3a,s2.w)); }
+                            { vec4 kv = dec4_u8(kw3 & 0x0F0F0F0Fu) - vec4(8.0); s3 = vec4(DOT4_ADD(kv,q0a,s3.x), DOT4_ADD(kv,q1a,s3.y), DOT4_ADD(kv,q2a,s3.z), DOT4_ADD(kv,q3a,s3.w)); }
+                            uint vw0 = v_cache[kb_d],       vs0 = v_cache[kb_s];
+                            uint vw1 = v_cache[kb_d + 18u], vs1 = v_cache[kb_s + 18u];
+                            uint vw2 = v_cache[kb_d + 36u], vs2 = v_cache[kb_s + 36u];
+                            uint vw3 = v_cache[kb_d + 54u], vs3 = v_cache[kb_s + 54u];
+                            { vec4 kv = dec4_u8((kw0 >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); float c = unpackHalf2x16(ks0 >> sc_sh).x; s0 = vec4(sum16(DOT4_ADD(kv,q0b,s0.x)*c), sum16(DOT4_ADD(kv,q1b,s0.y)*c), sum16(DOT4_ADD(kv,q2b,s0.z)*c), sum16(DOT4_ADD(kv,q3b,s0.w)*c)); }
+                            { vec4 kv = dec4_u8((kw1 >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); float c = unpackHalf2x16(ks1 >> sc_sh).x; s1 = vec4(sum16(DOT4_ADD(kv,q0b,s1.x)*c), sum16(DOT4_ADD(kv,q1b,s1.y)*c), sum16(DOT4_ADD(kv,q2b,s1.z)*c), sum16(DOT4_ADD(kv,q3b,s1.w)*c)); }
+                            { vec4 kv = dec4_u8((kw2 >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); float c = unpackHalf2x16(ks2 >> sc_sh).x; s2 = vec4(sum16(DOT4_ADD(kv,q0b,s2.x)*c), sum16(DOT4_ADD(kv,q1b,s2.y)*c), sum16(DOT4_ADD(kv,q2b,s2.z)*c), sum16(DOT4_ADD(kv,q3b,s2.w)*c)); }
+                            { vec4 kv = dec4_u8((kw3 >> 4u) & 0x0F0F0F0Fu) - vec4(8.0); float c = unpackHalf2x16(ks3 >> sc_sh).x; s3 = vec4(sum16(DOT4_ADD(kv,q0b,s3.x)*c), sum16(DOT4_ADD(kv,q1b,s3.y)*c), sum16(DOT4_ADD(kv,q2b,s3.z)*c), sum16(DOT4_ADD(kv,q3b,s3.w)*c)); }
+                            kb_d += kb_step; kb_s += kb_step;
+                            vec4 mn = max(mm, max(max(s0, s1), max(s2, s3)));
+                            vec4 al = exp2(mm - mn);
+                            mm = mn;
+                            ll *= al;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                            o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
+                            vec4 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
+                            ll += p0 + p1 + p2 + p3;
+                            VAF4_4(vw0, vs0, p0); VAF4_4(vw1, vs1, p1);
+                            VAF4_4(vw2, vs2, p2); VAF4_4(vw3, vs3, p3);
+                        }
+                    } else {
+                        for (uint it = 0u; it < n_full; ++it) {
+                            uint kw0 = k_cache[kb_d],       ks0 = k_cache[kb_s];
+                            uint kw1 = k_cache[kb_d + 18u], ks1 = k_cache[kb_s + 18u];
+                            uint kw2 = k_cache[kb_d + 36u], ks2 = k_cache[kb_s + 36u];
+                            uint kw3 = k_cache[kb_d + 54u], ks3 = k_cache[kb_s + 54u];
+                            uint vw0 = v_cache[kb_d],       vs0 = v_cache[kb_s];
+                            uint vw1 = v_cache[kb_d + 18u], vs1 = v_cache[kb_s + 18u];
+                            uint vw2 = v_cache[kb_d + 36u], vs2 = v_cache[kb_s + 36u];
+                            uint vw3 = v_cache[kb_d + 54u], vs3 = v_cache[kb_s + 54u];
+                            kb_d += kb_step; kb_s += kb_step;
+                            vec3 s0, s1, s2, s3;
+                            KDF4_3(kw0, ks0, s0); KDF4_3(kw1, ks1, s1);
+                            KDF4_3(kw2, ks2, s2); KDF4_3(kw3, ks3, s3);
+                            vec3 mn = max(mm.xyz, max(max(s0, s1), max(s2, s3)));
+                            vec3 al = exp2(mm.xyz - mn);
+                            mm.xyz = mn;
+                            ll.xyz *= al;
+                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y; o2a *= al.z; o2b *= al.z;
+                            vec3 p0 = exp2(s0 - mn), p1 = exp2(s1 - mn), p2 = exp2(s2 - mn), p3 = exp2(s3 - mn);
+                            ll.xyz += p0 + p1 + p2 + p3;
+                            VAF4_3(vw0, vs0, p0); VAF4_3(vw1, vs1, p1);
+                            VAF4_3(vw2, vs2, p2); VAF4_3(vw3, vs3, p3);
+                        }
                     }
-
-                    // Exact tail for any remaining 1..(n_hw*4-1) tokens (uniform sum16 before tv guard).
-                    uint t_tail0    = seg_s + n_full * step4;
-                    uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) / n_hw;
+                    uint t_tail0    = seg_s + (n_full << (log2_nhw + 2u));
+                    uint tail_iters = (seg_e - t_tail0 + n_hw - 1u) >> log2_nhw;
                     for (uint ti = 0u; ti < tail_iters; ++ti) {
-                        uint t   = t_tail0 + ti * n_hw + hw_id;
+                        uint t   = t_tail0 + (ti << log2_nhw) + hw_id;
                         bool tv  = (t < seg_e);
                         uint kb  = base_h + (tv ? t : seg_s) * 18u;
                         uint kw  = tv ? k_cache[kb + l16] : 0u;
                         uint ks  = tv ? k_cache[kb + 16u + sc_w] : 0u;
-                        uint vw  = tv ? v_cache[kb + l16] : 0u;
-                        uint vs  = tv ? v_cache[kb + 16u + sc_w] : 0u;
                         vec4 s;
-                        KDF(kw, ks, s);
+                        KDF4_4(kw, ks, s);
                         if (tv) {
-                            vec4 mn = max(mm, s);
-                            vec4 al = exp2(mm - mn);
-                            vec4 p  = exp2(s - mn);
-                            mm = mn;
-                            ll = ll * al + p;
+                            uint vw = v_cache[kb + l16], vs = v_cache[kb + 16u + sc_w];
+                            vec4 mn = max(mm, s), al = exp2(mm - mn), p = exp2(s - mn);
+                            mm = mn; ll = ll * al + p;
                             o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
                             o2a *= al.z; o2b *= al.z; o3a *= al.w; o3b *= al.w;
-                            VAF(vw, vs, p);
+                            VAF4_4(vw, vs, p);
                         }
                     }
                 }
             }
-            #undef KDF
-            #undef VAF
-            #undef KDF8
-            #undef VAF8
+            #undef DOT4_ADD
+            #undef KDF8_4
+            #undef VAF8_4
+            #undef KDF4_4
+            #undef VAF4_4
+            #undef KDF8_3
+            #undef VAF8_3
+            #undef KDF4_3
+            #undef VAF4_3
 
-            // Intra-warp merge across half_w = 0 and half_w = 1 (zero LDS, zero barriers).
+
+            if (!kv_s8) {
+                vec4 t;
+                t = vec4(o0a.x, o0b.x, o0a.y, o0b.y); o0b = vec4(o0a.z, o0b.z, o0a.w, o0b.w); o0a = t;
+                t = vec4(o1a.x, o1b.x, o1a.y, o1b.y); o1b = vec4(o1a.z, o1b.z, o1a.w, o1b.w); o1a = t;
+                t = vec4(o2a.x, o2b.x, o2a.y, o2b.y); o2b = vec4(o2a.z, o2b.z, o2a.w, o2b.w); o2a = t;
+                t = vec4(o3a.x, o3b.x, o3a.y, o3b.y); o3b = vec4(o3a.z, o3b.z, o3a.w, o3b.w); o3a = t;
+            }
+
             vec4 om = max(mm, subgroupShuffleXor(mm, 16u));
             vec4 ws = exp2(mm - om);
             vec4 lx = ll * ws;
@@ -477,7 +619,8 @@ void main() {
             vec4 r0a = o0a * ws.x + subgroupShuffleXor(o0a * ws.x, 16u), r0b = o0b * ws.x + subgroupShuffleXor(o0b * ws.x, 16u);
             vec4 r1a = o1a * ws.y + subgroupShuffleXor(o1a * ws.y, 16u), r1b = o1b * ws.y + subgroupShuffleXor(o1b * ws.y, 16u);
             vec4 r2a = o2a * ws.z + subgroupShuffleXor(o2a * ws.z, 16u), r2b = o2b * ws.z + subgroupShuffleXor(o2b * ws.z, 16u);
-            vec4 r3a = o3a * ws.w + subgroupShuffleXor(o3a * ws.w, 16u), r3b = o3b * ws.w + subgroupShuffleXor(o3b * ws.w, 16u);
+            vec4 r3a = vec4(0.0), r3b = vec4(0.0);
+            if (has_h3) { r3a = o3a * ws.w + subgroupShuffleXor(o3a * ws.w, 16u); r3b = o3b * ws.w + subgroupShuffleXor(o3b * ws.w, 16u); }
 
             if (warps_per_g == 1u) {
                 #define STORE_DIRECT(idx, ra, rb, om_v, lo_v) { \
@@ -511,22 +654,24 @@ void main() {
                 STORE_DIRECT(3u, r3a, r3b, om.w, lo.w);
                 #undef STORE_DIRECT
             } else {
-                // Cross-warp t-split merge for G<=8 (2 warps for G=5..8, 4 warps for G<=4) reusing s_m, s_l, s_tile_k.
-                if (half_w == 0u && l16 == 0u) {
-                    s_m[warp * 4u + 0u] = om.x; s_l[warp * 4u + 0u] = lo.x;
-                    s_m[warp * 4u + 1u] = om.y; s_l[warp * 4u + 1u] = lo.y;
-                    s_m[warp * 4u + 2u] = om.z; s_l[warp * 4u + 2u] = lo.z;
-                    s_m[warp * 4u + 3u] = om.w; s_l[warp * 4u + 3u] = lo.w;
+                // Triple-LDS cross-warp merge: heads 0,1,2 in s_tile_k, s_tile_v, s_buf with 1 barrier!
+                if (half_w == 0u) {
+                    if (l16 == 0u) {
+                        s_m[warp * 4u + 0u] = om.x; s_l[warp * 4u + 0u] = lo.x;
+                        s_m[warp * 4u + 1u] = om.y; s_l[warp * 4u + 1u] = lo.y;
+                        s_m[warp * 4u + 2u] = om.z; s_l[warp * 4u + 2u] = lo.z;
+                        s_m[warp * 4u + 3u] = om.w; s_l[warp * 4u + 3u] = lo.w;
+                    }
+                    uint bs = warp * 128u + ob;
+                    s_tile_k[bs+0u]=floatBitsToUint(r0a.x); s_tile_k[bs+1u]=floatBitsToUint(r0a.y); s_tile_k[bs+2u]=floatBitsToUint(r0a.z); s_tile_k[bs+3u]=floatBitsToUint(r0a.w);
+                    s_tile_k[bs+4u]=floatBitsToUint(r0b.x); s_tile_k[bs+5u]=floatBitsToUint(r0b.y); s_tile_k[bs+6u]=floatBitsToUint(r0b.z); s_tile_k[bs+7u]=floatBitsToUint(r0b.w);
+                    s_tile_v[bs+0u]=floatBitsToUint(r1a.x); s_tile_v[bs+1u]=floatBitsToUint(r1a.y); s_tile_v[bs+2u]=floatBitsToUint(r1a.z); s_tile_v[bs+3u]=floatBitsToUint(r1a.w);
+                    s_tile_v[bs+4u]=floatBitsToUint(r1b.x); s_tile_v[bs+5u]=floatBitsToUint(r1b.y); s_tile_v[bs+6u]=floatBitsToUint(r1b.z); s_tile_v[bs+7u]=floatBitsToUint(r1b.w);
+                    s_buf[bs+0u]=r2a.x; s_buf[bs+1u]=r2a.y; s_buf[bs+2u]=r2a.z; s_buf[bs+3u]=r2a.w;
+                    s_buf[bs+4u]=r2b.x; s_buf[bs+5u]=r2b.y; s_buf[bs+6u]=r2b.z; s_buf[bs+7u]=r2b.w;
                 }
-                #define MERGE_WG(idx, ra, rb) { \
-                    if (half_w == 0u) { \
-                        uint bs = warp * 128u + ob; \
-                        s_tile_k[bs + 0u] = floatBitsToUint((ra).x); s_tile_k[bs + 1u] = floatBitsToUint((ra).y); \
-                        s_tile_k[bs + 2u] = floatBitsToUint((ra).z); s_tile_k[bs + 3u] = floatBitsToUint((ra).w); \
-                        s_tile_k[bs + 4u] = floatBitsToUint((rb).x); s_tile_k[bs + 5u] = floatBitsToUint((rb).y); \
-                        s_tile_k[bs + 6u] = floatBitsToUint((rb).z); s_tile_k[bs + 7u] = floatBitsToUint((rb).w); \
-                    } \
-                    barrier(); \
+                barrier();
+                #define REDUCE_U(idx, arr) { \
                     if (w_t == 0u && half_w == 0u && (h0 + (idx)) < G) { \
                         uint w0 = h_grp * warps_per_g; \
                         float gm = -1e30; \
@@ -539,12 +684,9 @@ void main() {
                                 float sc = exp2(s_m[(w0 + k) * 4u + (idx)] - gm); \
                                 gl += lk * sc; \
                                 uint ks = (w0 + k) * 128u + ob; \
-                                vec4 xa = vec4(uintBitsToFloat(s_tile_k[ks + 0u]), uintBitsToFloat(s_tile_k[ks + 1u]), \
-                                               uintBitsToFloat(s_tile_k[ks + 2u]), uintBitsToFloat(s_tile_k[ks + 3u])); \
-                                vec4 xb = vec4(uintBitsToFloat(s_tile_k[ks + 4u]), uintBitsToFloat(s_tile_k[ks + 5u]), \
-                                               uintBitsToFloat(s_tile_k[ks + 6u]), uintBitsToFloat(s_tile_k[ks + 7u])); \
-                                aa = fma(xa, vec4(sc), aa); \
-                                ab = fma(xb, vec4(sc), ab); \
+                                vec4 xa = vec4(uintBitsToFloat(arr[ks+0u]), uintBitsToFloat(arr[ks+1u]), uintBitsToFloat(arr[ks+2u]), uintBitsToFloat(arr[ks+3u])); \
+                                vec4 xb = vec4(uintBitsToFloat(arr[ks+4u]), uintBitsToFloat(arr[ks+5u]), uintBitsToFloat(arr[ks+6u]), uintBitsToFloat(arr[ks+7u])); \
+                                aa = fma(xa, vec4(sc), aa); ab = fma(xb, vec4(sc), ab); \
                             } \
                         } \
                         uint qh = qh0 + (idx); \
@@ -553,51 +695,93 @@ void main() {
                             vec4 oa_f = aa * inv_l, ob_f = ab * inv_l; \
                             if ((pc.flags & 8u) != 0u) { \
                                 uint gb = qh * 256u + 128u + ob; \
-                                vec4 ga  = vec4(q_in[gb + 0u], q_in[gb + 1u], q_in[gb + 2u], q_in[gb + 3u]); \
-                                vec4 gbv = vec4(q_in[gb + 4u], q_in[gb + 5u], q_in[gb + 6u], q_in[gb + 7u]); \
-                                oa_f /= (vec4(1.0) + exp(-ga)); \
-                                ob_f /= (vec4(1.0) + exp(-gbv)); \
+                                oa_f /= (vec4(1.0) + exp(-vec4(q_in[gb+0u], q_in[gb+1u], q_in[gb+2u], q_in[gb+3u]))); \
+                                ob_f /= (vec4(1.0) + exp(-vec4(q_in[gb+4u], q_in[gb+5u], q_in[gb+6u], q_in[gb+7u]))); \
                             } \
                             uint dst = qh * 128u + ob; \
-                            a_out[dst + 0u] = oa_f.x; a_out[dst + 1u] = oa_f.y; a_out[dst + 2u] = oa_f.z; a_out[dst + 3u] = oa_f.w; \
-                            a_out[dst + 4u] = ob_f.x; a_out[dst + 5u] = ob_f.y; a_out[dst + 6u] = ob_f.z; a_out[dst + 7u] = ob_f.w; \
+                            a_out[dst+0u]=oa_f.x; a_out[dst+1u]=oa_f.y; a_out[dst+2u]=oa_f.z; a_out[dst+3u]=oa_f.w; \
+                            a_out[dst+4u]=ob_f.x; a_out[dst+5u]=ob_f.y; a_out[dst+6u]=ob_f.z; a_out[dst+7u]=ob_f.w; \
                         } else { \
                             uint sb = (qh * pc.n_splits + sp) * 130u; \
                             if (l16 == 0u) { split_buf[sb] = gm; split_buf[sb + 1u] = gl; } \
                             uint dst = sb + 2u + ob; \
-                            split_buf[dst + 0u] = aa.x; split_buf[dst + 1u] = aa.y; split_buf[dst + 2u] = aa.z; split_buf[dst + 3u] = aa.w; \
-                            split_buf[dst + 4u] = ab.x; split_buf[dst + 5u] = ab.y; split_buf[dst + 6u] = ab.z; split_buf[dst + 7u] = ab.w; \
+                            split_buf[dst+0u]=aa.x; split_buf[dst+1u]=aa.y; split_buf[dst+2u]=aa.z; split_buf[dst+3u]=aa.w; \
+                            split_buf[dst+4u]=ab.x; split_buf[dst+5u]=ab.y; split_buf[dst+6u]=ab.z; split_buf[dst+7u]=ab.w; \
                         } \
                     } \
-                    barrier(); \
                 }
-                MERGE_WG(0u, r0a, r0b);
-                MERGE_WG(1u, r1a, r1b);
-                MERGE_WG(2u, r2a, r2b);
-                MERGE_WG(3u, r3a, r3b);
-                #undef MERGE_WG
+                #define REDUCE_F(idx, arr) { \
+                    if (w_t == 0u && half_w == 0u && (h0 + (idx)) < G) { \
+                        uint w0 = h_grp * warps_per_g; \
+                        float gm = -1e30; \
+                        for (uint k = 0u; k < warps_per_g; ++k) gm = max(gm, s_m[(w0 + k) * 4u + (idx)]); \
+                        float gl = 0.0; \
+                        vec4 aa = vec4(0.0), ab = vec4(0.0); \
+                        for (uint k = 0u; k < warps_per_g; ++k) { \
+                            float lk = s_l[(w0 + k) * 4u + (idx)]; \
+                            if (lk > 0.0) { \
+                                float sc = exp2(s_m[(w0 + k) * 4u + (idx)] - gm); \
+                                gl += lk * sc; \
+                                uint ks = (w0 + k) * 128u + ob; \
+                                vec4 xa = vec4(arr[ks+0u], arr[ks+1u], arr[ks+2u], arr[ks+3u]); \
+                                vec4 xb = vec4(arr[ks+4u], arr[ks+5u], arr[ks+6u], arr[ks+7u]); \
+                                aa = fma(xa, vec4(sc), aa); ab = fma(xb, vec4(sc), ab); \
+                            } \
+                        } \
+                        uint qh = qh0 + (idx); \
+                        if (pc.n_splits == 1u) { \
+                            float inv_l = 1.0 / (gl + 1e-12); \
+                            vec4 oa_f = aa * inv_l, ob_f = ab * inv_l; \
+                            if ((pc.flags & 8u) != 0u) { \
+                                uint gb = qh * 256u + 128u + ob; \
+                                oa_f /= (vec4(1.0) + exp(-vec4(q_in[gb+0u], q_in[gb+1u], q_in[gb+2u], q_in[gb+3u]))); \
+                                ob_f /= (vec4(1.0) + exp(-vec4(q_in[gb+4u], q_in[gb+5u], q_in[gb+6u], q_in[gb+7u]))); \
+                            } \
+                            uint dst = qh * 128u + ob; \
+                            a_out[dst+0u]=oa_f.x; a_out[dst+1u]=oa_f.y; a_out[dst+2u]=oa_f.z; a_out[dst+3u]=oa_f.w; \
+                            a_out[dst+4u]=ob_f.x; a_out[dst+5u]=ob_f.y; a_out[dst+6u]=ob_f.z; a_out[dst+7u]=ob_f.w; \
+                        } else { \
+                            uint sb = (qh * pc.n_splits + sp) * 130u; \
+                            if (l16 == 0u) { split_buf[sb] = gm; split_buf[sb + 1u] = gl; } \
+                            uint dst = sb + 2u + ob; \
+                            split_buf[dst+0u]=aa.x; split_buf[dst+1u]=aa.y; split_buf[dst+2u]=aa.z; split_buf[dst+3u]=aa.w; \
+                            split_buf[dst+4u]=ab.x; split_buf[dst+5u]=ab.y; split_buf[dst+6u]=ab.z; split_buf[dst+7u]=ab.w; \
+                        } \
+                    } \
+                }
+                REDUCE_U(0u, s_tile_k);
+                REDUCE_U(1u, s_tile_v);
+                REDUCE_F(2u, s_buf);
+                if (g_rem > 3u) {
+                    barrier();
+                    if (half_w == 0u) {
+                        uint bs = warp * 128u + ob;
+                        s_tile_k[bs+0u]=floatBitsToUint(r3a.x); s_tile_k[bs+1u]=floatBitsToUint(r3a.y); s_tile_k[bs+2u]=floatBitsToUint(r3a.z); s_tile_k[bs+3u]=floatBitsToUint(r3a.w);
+                        s_tile_k[bs+4u]=floatBitsToUint(r3b.x); s_tile_k[bs+5u]=floatBitsToUint(r3b.y); s_tile_k[bs+6u]=floatBitsToUint(r3b.z); s_tile_k[bs+7u]=floatBitsToUint(r3b.w);
+                    }
+                    barrier();
+                    REDUCE_U(3u, s_tile_k);
+                }
+                #undef REDUCE_U
+                #undef REDUCE_F
             }
             return;
         }
 
-        // Fast pure-FP32 D==256 path (Qwen3.8-27B G=6, qwen4exp FullAttn G=8):
-        // Same dispatch grid lnkv * ((G + 7) >> 3): 1 warp owns 2 query heads sharing decoded K/V,
-        // 4-token unrolled online softmax (1 rescale/4 tok), zero LDS/barriers in inner loop!
-        // Adaptive warps_per_g (4 for G<=2, 2 for G<=4, 1 for G>4) keeps warps busy without changing host grid.
-        // Sparse-indexer hook slot: future qwen4exp >2K block-list can replace seg_s/seg_e iteration here.
         if (D == 256u) {
             uint g_chunks    = (G + 7u) >> 3u;
             uint kvh         = blk / g_chunks;
             uint g_chunk     = blk % g_chunks;
             uint g_rem       = G - g_chunk * 8u;
-            uint warps_per_g = (g_rem <= 2u) ? 4u : ((g_rem <= 4u) ? 2u : 1u);
-            uint h_grp       = warp / warps_per_g;
-            uint w_t         = warp % warps_per_g;
+            uint log2_wpg    = (g_rem <= 2u) ? 2u : ((g_rem <= 4u) ? 1u : 0u);
+            uint warps_per_g = 1u << log2_wpg;
+            uint h_grp       = warp >> log2_wpg;
+            uint w_t         = warp & (warps_per_g - 1u);
             uint h0          = g_chunk * 8u + h_grp * 2u;
             uint qh0         = kvh * G + h0;
             uint ob          = lane << 3u;
             uint sc_w        = lane >> 3u;
-            bool sc_hi       = (((lane >> 2u) & 1u) != 0u);
+            uint sc_sh       = ((lane >> 2u) & 1u) << 4u;
             uint base_h      = pc.kv_base_u32 + kvh * pc.max_slots * 36u;
 
             if (warps_per_g == 1u && h0 >= G) return;
@@ -608,149 +792,149 @@ void main() {
             vec4 q0a = LDF_G256(0u, 0u), q0b = LDF_G256(0u, 4u);
             vec4 q1a = LDF_G256(1u, 0u), q1b = LDF_G256(1u, 4u);
             #undef LDF_G256
+            {
+                vec4 t;
+                t = vec4(q0a.x, q0a.z, q0b.x, q0b.z); q0b = vec4(q0a.y, q0a.w, q0b.y, q0b.w); q0a = t;
+                t = vec4(q1a.x, q1a.z, q1b.x, q1b.z); q1b = vec4(q1a.y, q1a.w, q1b.y, q1b.w); q1a = t;
+            }
+            vec2 q_bias = vec2(
+                ((q0a.x + q0a.y + q0a.z + q0a.w) + (q0b.x + q0b.y + q0b.z + q0b.w)) * -8.0,
+                ((q1a.x + q1a.y + q1a.z + q1a.w) + (q1b.x + q1b.y + q1b.z + q1b.w)) * -8.0
+            );
 
             vec4 o0a = vec4(0.0), o0b = vec4(0.0), o1a = vec4(0.0), o1b = vec4(0.0);
-            vec2 mm = vec2(-1e30), ll = vec2(0.0);
+            vec2 mm = vec2(-1e30), ll = vec2(0.0), vbias = vec2(0.0);
 
             #define KDF256(kw, ks, sv) { \
-                vec4 ka = dec4(kw), kb = dec4((kw) >> 16u); \
-                vec2 kp = unpackHalf2x16(ks); \
-                float c = sc_hi ? kp.y : kp.x; \
-                sv = vec2(subgroupAdd((dot(ka, q0a) + dot(kb, q0b)) * c), \
-                          subgroupAdd((dot(ka, q1a) + dot(kb, q1b)) * c)); \
+                vec4 ka = dec4_u8((kw) & 0x0F0F0F0Fu); \
+                vec4 kb = dec4_u8(((kw) >> 4u) & 0x0F0F0F0Fu); \
+                float c = unpackHalf2x16((ks) >> sc_sh).x; \
+                sv = vec2(subgroupAdd((dot8_bias(ka, q0a, kb, q0b, q_bias.x)) * c), \
+                          subgroupAdd((dot8_bias(ka, q1a, kb, q1b, q_bias.y)) * c)); \
             }
             #define VAF256(vw, vs, pp) { \
-                vec2 vp = unpackHalf2x16(vs); \
-                vec2 pv = (pp) * (sc_hi ? vp.y : vp.x); \
-                vec4 va = dec4(vw), vb = dec4((vw) >> 16u); \
+                vec2 pv = (pp) * unpackHalf2x16((vs) >> sc_sh).x; \
+                vbias += pv; \
+                vec4 va = dec4_u8((vw) & 0x0F0F0F0Fu); \
+                vec4 vb = dec4_u8(((vw) >> 4u) & 0x0F0F0F0Fu); \
                 o0a = fma(vec4(pv.x), va, o0a); o0b = fma(vec4(pv.x), vb, o0b); \
                 o1a = fma(vec4(pv.y), va, o1a); o1b = fma(vec4(pv.y), vb, o1b); \
             }
 
             if ((pc.flags & 128u) != 0u) {
-                // QSA sparse attention (qwen4exp >2K): pc.recall_len unique 4-token pools at sel_pools[recall_base..]
-                // + incomplete tail [((pos+1)&~3)..pos] handled on last split. Zero extra VGPRs, 4-tok unrolled!
                 uint n_pools = pc.recall_len;
                 uint p_start = (sp * n_pools) / pc.n_splits;
                 uint p_end   = ((sp + 1u) * n_pools) / pc.n_splits;
                 for (uint pi = p_start + w_t; pi < p_end; pi += warps_per_g) {
-                    uint t   = sel_pools[pc.recall_base + pi] * 4u;
-                    uint kb0 = base_h + t * 36u, kb1 = kb0 + 36u, kb2 = kb0 + 72u, kb3 = kb0 + 108u;
-                    uint kw0 = k_cache[kb0 + lane], ks0 = k_cache[kb0 + 32u + sc_w];
-                    uint kw1 = k_cache[kb1 + lane], ks1 = k_cache[kb1 + 32u + sc_w];
-                    uint kw2 = k_cache[kb2 + lane], ks2 = k_cache[kb2 + 32u + sc_w];
-                    uint kw3 = k_cache[kb3 + lane], ks3 = k_cache[kb3 + 32u + sc_w];
-                    uint vw0 = v_cache[kb0 + lane], vs0 = v_cache[kb0 + 32u + sc_w];
-                    uint vw1 = v_cache[kb1 + lane], vs1 = v_cache[kb1 + 32u + sc_w];
-                    uint vw2 = v_cache[kb2 + lane], vs2 = v_cache[kb2 + 32u + sc_w];
-                    uint vw3 = v_cache[kb3 + lane], vs3 = v_cache[kb3 + 32u + sc_w];
+                    uint t    = sel_pools[pc.recall_base + pi] << 2u;
+                    uint kb0  = base_h + t * 36u;
+                    uint kb_d = kb0 + lane;
+                    uint kb_s = kb0 + 32u + sc_w;
+                    uint kw0 = k_cache[kb_d],        ks0 = k_cache[kb_s];
+                    uint kw1 = k_cache[kb_d + 36u],  ks1 = k_cache[kb_s + 36u];
+                    uint kw2 = k_cache[kb_d + 72u],  ks2 = k_cache[kb_s + 72u];
+                    uint kw3 = k_cache[kb_d + 108u], ks3 = k_cache[kb_s + 108u];
+                    uint vw0 = v_cache[kb_d],        vs0 = v_cache[kb_s];
+                    uint vw1 = v_cache[kb_d + 36u],  vs1 = v_cache[kb_s + 36u];
+                    uint vw2 = v_cache[kb_d + 72u],  vs2 = v_cache[kb_s + 72u];
+                    uint vw3 = v_cache[kb_d + 108u], vs3 = v_cache[kb_s + 108u];
                     vec2 s0, s1, s2, s3;
                     KDF256(kw0, ks0, s0); KDF256(kw1, ks1, s1); KDF256(kw2, ks2, s2); KDF256(kw3, ks3, s3);
                     vec2 mn = max(mm, max(max(s0, s1), max(s2, s3)));
                     vec2 al = exp2(mm - mn);
                     mm = mn;
-                    ll *= al;
+                    ll *= al; vbias *= al;
                     o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
                     vec2 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
                     ll += p0 + p1 + p2 + p3;
                     VAF256(vw0, vs0, p0); VAF256(vw1, vs1, p1); VAF256(vw2, vs2, p2); VAF256(vw3, vs3, p3);
                 }
                 if (sp + 1u == pc.n_splits) {
-                    uint tail_end   = min(pc.pos + 1u, pc.max_slots);
-                    uint tail_base  = tail_end & ~3u;
-                    uint tail_iters = (tail_end - tail_base + warps_per_g - 1u) / warps_per_g;
-                    for (uint ti = 0u; ti < tail_iters; ++ti) {
-                        uint t  = tail_base + ti * warps_per_g + w_t;
-                        bool tv = (t < tail_end);
-                        uint kb = base_h + (tv ? t : tail_base) * 36u;
-                        uint kw = tv ? k_cache[kb + lane] : 0u;
-                        uint ks = tv ? k_cache[kb + 32u + sc_w] : 0u;
-                        uint vw = tv ? v_cache[kb + lane] : 0u;
-                        uint vs = tv ? v_cache[kb + 32u + sc_w] : 0u;
+                    uint tail_end  = min(pc.pos + 1u, pc.max_slots);
+                    uint tail_base = tail_end & ~3u;
+                    for (uint t = tail_base + w_t; t < tail_end; t += warps_per_g) {
+                        uint kb = base_h + t * 36u;
+                        uint kw = k_cache[kb + lane], ks = k_cache[kb + 32u + sc_w];
+                        uint vw = v_cache[kb + lane], vs = v_cache[kb + 32u + sc_w];
                         vec2 s;
                         KDF256(kw, ks, s);
-                        if (tv) {
-                            vec2 mn = max(mm, s);
-                            vec2 al = exp2(mm - mn);
-                            vec2 p  = exp2(s - mn);
-                            mm = mn;
-                            ll = ll * al + p;
-                            o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
-                            VAF256(vw, vs, p);
-                        }
+                        vec2 mn = max(mm, s), al = exp2(mm - mn), p = exp2(s - mn);
+                        mm = mn; ll = ll * al + p; vbias *= al;
+                        o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
+                        VAF256(vw, vs, p);
                     }
                 }
             } else {
-            uint t_abs_start = (pc.win_len > 0u && (pc.pos + 1u) > pc.win_len) ? (pc.pos + 1u - pc.win_len) : 0u;
-            uint split_len   = t_end - t_start;
-            for (uint seg = 0u; seg < 2u; ++seg) {
-                uint seg_s = 0u, seg_e = 0u;
-                if (pc.win_len > 0u) {
-                    uint phys_s = (t_abs_start + t_start) % pc.max_slots;
-                    uint len0   = min(split_len, pc.max_slots - phys_s);
-                    if (seg == 0u) { seg_s = phys_s; seg_e = phys_s + len0; }
-                    else           { seg_s = 0u;     seg_e = split_len - len0; }
-                } else if (seg == 0u) {
-                    seg_s = t_start;
-                    seg_e = min(t_end, eff_hot);
-                } else if (eff_recall > 0u && t_end > eff_hot) {
-                    seg_s = pc.recall_base + (max(t_start, eff_hot) - eff_hot);
-                    seg_e = pc.recall_base + (t_end - eff_hot);
-                }
-                if (seg_s >= seg_e) continue;
+                uint t_abs_start = (pc.win_len > 0u && (pc.pos + 1u) > pc.win_len) ? (pc.pos + 1u - pc.win_len) : 0u;
+                uint split_len   = t_end - t_start;
+                uint step4       = warps_per_g << 2u;
+                uint kb_step     = step4 * 36u;
+                for (uint seg = 0u; seg < 2u; ++seg) {
+                    uint seg_s = 0u, seg_e = 0u;
+                    if (pc.win_len > 0u) {
+                        uint phys_s = (t_abs_start + t_start) % pc.max_slots;
+                        uint len0   = min(split_len, pc.max_slots - phys_s);
+                        if (seg == 0u) { seg_s = phys_s; seg_e = phys_s + len0; }
+                        else           { seg_s = 0u;     seg_e = split_len - len0; }
+                    } else if (seg == 0u) {
+                        seg_s = t_start;
+                        seg_e = min(t_end, eff_hot);
+                    } else if (eff_recall > 0u && t_end > eff_hot) {
+                        seg_s = pc.recall_base + (max(t_start, eff_hot) - eff_hot);
+                        seg_e = pc.recall_base + (t_end - eff_hot);
+                    }
+                    if (seg_s >= seg_e) continue;
 
-                uint seg_len = seg_e - seg_s;
-                uint step4   = warps_per_g << 2u;
-                uint n_full  = seg_len / step4;
+                    uint seg_len = seg_e - seg_s;
+                    uint n_full  = seg_len >> (log2_wpg + 2u);
+                    uint kb_base = base_h + (seg_s + (w_t << 2u)) * 36u;
+                    uint kb_d    = kb_base + lane;
+                    uint kb_s    = kb_base + 32u + sc_w;
                 for (uint it = 0u; it < n_full; ++it) {
-                    uint t   = seg_s + it * step4 + (w_t << 2u);
-                    uint kb0 = base_h + t * 36u, kb1 = kb0 + 36u, kb2 = kb0 + 72u, kb3 = kb0 + 108u;
-                    uint kw0 = k_cache[kb0 + lane], ks0 = k_cache[kb0 + 32u + sc_w];
-                    uint kw1 = k_cache[kb1 + lane], ks1 = k_cache[kb1 + 32u + sc_w];
-                    uint kw2 = k_cache[kb2 + lane], ks2 = k_cache[kb2 + 32u + sc_w];
-                    uint kw3 = k_cache[kb3 + lane], ks3 = k_cache[kb3 + 32u + sc_w];
-                    uint vw0 = v_cache[kb0 + lane], vs0 = v_cache[kb0 + 32u + sc_w];
-                    uint vw1 = v_cache[kb1 + lane], vs1 = v_cache[kb1 + 32u + sc_w];
-                    uint vw2 = v_cache[kb2 + lane], vs2 = v_cache[kb2 + 32u + sc_w];
-                    uint vw3 = v_cache[kb3 + lane], vs3 = v_cache[kb3 + 32u + sc_w];
+                    uint kw0 = k_cache[kb_d],        ks0 = k_cache[kb_s];
+                    uint kw1 = k_cache[kb_d + 36u],  ks1 = k_cache[kb_s + 36u];
+                    uint kw2 = k_cache[kb_d + 72u],  ks2 = k_cache[kb_s + 72u];
+                    uint kw3 = k_cache[kb_d + 108u], ks3 = k_cache[kb_s + 108u];
+                    uint vw0 = v_cache[kb_d],        vs0 = v_cache[kb_s];
+                    uint vw1 = v_cache[kb_d + 36u],  vs1 = v_cache[kb_s + 36u];
+                    uint vw2 = v_cache[kb_d + 72u],  vs2 = v_cache[kb_s + 72u];
+                    uint vw3 = v_cache[kb_d + 108u], vs3 = v_cache[kb_s + 108u];
+                    kb_d += kb_step; kb_s += kb_step;
                     vec2 s0, s1, s2, s3;
                     KDF256(kw0, ks0, s0); KDF256(kw1, ks1, s1); KDF256(kw2, ks2, s2); KDF256(kw3, ks3, s3);
                     vec2 mn = max(mm, max(max(s0, s1), max(s2, s3)));
                     vec2 al = exp2(mm - mn);
                     mm = mn;
-                    ll *= al;
+                    ll *= al; vbias *= al;
                     o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
                     vec2 p0 = exp2(s0 - mm), p1 = exp2(s1 - mm), p2 = exp2(s2 - mm), p3 = exp2(s3 - mm);
                     ll += p0 + p1 + p2 + p3;
                     VAF256(vw0, vs0, p0); VAF256(vw1, vs1, p1); VAF256(vw2, vs2, p2); VAF256(vw3, vs3, p3);
                 }
-
-                uint t_tail0    = seg_s + n_full * step4;
-                uint tail_iters = (seg_e - t_tail0 + warps_per_g - 1u) / warps_per_g;
-                for (uint ti = 0u; ti < tail_iters; ++ti) {
-                    uint t  = t_tail0 + ti * warps_per_g + w_t;
-                    bool tv = (t < seg_e);
-                    uint kb = base_h + (tv ? t : seg_s) * 36u;
-                    uint kw = tv ? k_cache[kb + lane] : 0u;
-                    uint ks = tv ? k_cache[kb + 32u + sc_w] : 0u;
-                    uint vw = tv ? v_cache[kb + lane] : 0u;
-                    uint vs = tv ? v_cache[kb + 32u + sc_w] : 0u;
-                    vec2 s;
-                    KDF256(kw, ks, s);
-                    if (tv) {
-                        vec2 mn = max(mm, s);
-                        vec2 al = exp2(mm - mn);
-                        vec2 p  = exp2(s - mn);
-                        mm = mn;
-                        ll = ll * al + p;
+                    uint t_tail0 = seg_s + (n_full << (log2_wpg + 2u));
+                    for (uint t = t_tail0 + w_t; t < seg_e; t += warps_per_g) {
+                        uint kb = base_h + t * 36u;
+                        uint kw = k_cache[kb + lane], ks = k_cache[kb + 32u + sc_w];
+                        uint vw = v_cache[kb + lane], vs = v_cache[kb + 32u + sc_w];
+                        vec2 s;
+                        KDF256(kw, ks, s);
+                        vec2 mn = max(mm, s), al = exp2(mm - mn), p = exp2(s - mn);
+                        mm = mn; ll = ll * al + p; vbias *= al;
                         o0a *= al.x; o0b *= al.x; o1a *= al.y; o1b *= al.y;
                         VAF256(vw, vs, p);
                     }
                 }
             }
-            }
             #undef KDF256
             #undef VAF256
+
+            o0a -= 8.0 * vbias.x; o0b -= 8.0 * vbias.x;
+            o1a -= 8.0 * vbias.y; o1b -= 8.0 * vbias.y;
+            {
+                vec4 t;
+                t = vec4(o0a.x, o0b.x, o0a.y, o0b.y); o0b = vec4(o0a.z, o0b.z, o0a.w, o0b.w); o0a = t;
+                t = vec4(o1a.x, o1b.x, o1a.y, o1b.y); o1b = vec4(o1a.z, o1b.z, o1a.w, o1b.w); o1a = t;
+            }
 
             if (warps_per_g == 1u) {
                 #define STORE_D256(idx, ra, rb, om_v, lo_v) { \
@@ -761,20 +945,18 @@ void main() {
                             vec4 oa_f = (ra) * inv_l, ob_f = (rb) * inv_l; \
                             if ((pc.flags & 8u) != 0u) { \
                                 uint gb = qh * 512u + 256u + ob; \
-                                vec4 ga  = vec4(q_in[gb + 0u], q_in[gb + 1u], q_in[gb + 2u], q_in[gb + 3u]); \
-                                vec4 gbv = vec4(q_in[gb + 4u], q_in[gb + 5u], q_in[gb + 6u], q_in[gb + 7u]); \
-                                oa_f /= (vec4(1.0) + exp(-ga)); \
-                                ob_f /= (vec4(1.0) + exp(-gbv)); \
+                                oa_f /= (vec4(1.0) + exp(-vec4(q_in[gb+0u], q_in[gb+1u], q_in[gb+2u], q_in[gb+3u]))); \
+                                ob_f /= (vec4(1.0) + exp(-vec4(q_in[gb+4u], q_in[gb+5u], q_in[gb+6u], q_in[gb+7u]))); \
                             } \
                             uint dst = qh * 256u + ob; \
-                            a_out[dst + 0u] = oa_f.x; a_out[dst + 1u] = oa_f.y; a_out[dst + 2u] = oa_f.z; a_out[dst + 3u] = oa_f.w; \
-                            a_out[dst + 4u] = ob_f.x; a_out[dst + 5u] = ob_f.y; a_out[dst + 6u] = ob_f.z; a_out[dst + 7u] = ob_f.w; \
+                            a_out[dst+0u]=oa_f.x; a_out[dst+1u]=oa_f.y; a_out[dst+2u]=oa_f.z; a_out[dst+3u]=oa_f.w; \
+                            a_out[dst+4u]=ob_f.x; a_out[dst+5u]=ob_f.y; a_out[dst+6u]=ob_f.z; a_out[dst+7u]=ob_f.w; \
                         } else { \
                             uint sb = (qh * pc.n_splits + sp) * 258u; \
                             if (lane == 0u) { split_buf[sb] = (om_v); split_buf[sb + 1u] = (lo_v); } \
                             uint dst = sb + 2u + ob; \
-                            split_buf[dst + 0u] = (ra).x; split_buf[dst + 1u] = (ra).y; split_buf[dst + 2u] = (ra).z; split_buf[dst + 3u] = (ra).w; \
-                            split_buf[dst + 4u] = (rb).x; split_buf[dst + 5u] = (rb).y; split_buf[dst + 6u] = (rb).z; split_buf[dst + 7u] = (rb).w; \
+                            split_buf[dst+0u]=(ra).x; split_buf[dst+1u]=(ra).y; split_buf[dst+2u]=(ra).z; split_buf[dst+3u]=(ra).w; \
+                            split_buf[dst+4u]=(rb).x; split_buf[dst+5u]=(rb).y; split_buf[dst+6u]=(rb).z; split_buf[dst+7u]=(rb).w; \
                         } \
                     } \
                 }
@@ -782,18 +964,17 @@ void main() {
                 STORE_D256(1u, o1a, o1b, mm.y, ll.y);
                 #undef STORE_D256
             } else {
-                // Cross-warp t-split merge for G<=4 reusing s_m, s_l, s_tile_k (oa), s_tile_v (ob).
                 if (lane == 0u) {
                     s_m[warp * 2u + 0u] = mm.x; s_l[warp * 2u + 0u] = ll.x;
                     s_m[warp * 2u + 1u] = mm.y; s_l[warp * 2u + 1u] = ll.y;
                 }
-                #define MERGE_D256(idx, ra, rb) { \
+                #define MERGE_D256(idx, ra, rb, do_post_bar) { \
                     { \
                         uint bs = warp * 128u + (lane << 2u); \
-                        s_tile_k[bs + 0u] = floatBitsToUint((ra).x); s_tile_k[bs + 1u] = floatBitsToUint((ra).y); \
-                        s_tile_k[bs + 2u] = floatBitsToUint((ra).z); s_tile_k[bs + 3u] = floatBitsToUint((ra).w); \
-                        s_tile_v[bs + 0u] = floatBitsToUint((rb).x); s_tile_v[bs + 1u] = floatBitsToUint((rb).y); \
-                        s_tile_v[bs + 2u] = floatBitsToUint((rb).z); s_tile_v[bs + 3u] = floatBitsToUint((rb).w); \
+                        s_tile_k[bs+0u]=floatBitsToUint((ra).x); s_tile_k[bs+1u]=floatBitsToUint((ra).y); \
+                        s_tile_k[bs+2u]=floatBitsToUint((ra).z); s_tile_k[bs+3u]=floatBitsToUint((ra).w); \
+                        s_tile_v[bs+0u]=floatBitsToUint((rb).x); s_tile_v[bs+1u]=floatBitsToUint((rb).y); \
+                        s_tile_v[bs+2u]=floatBitsToUint((rb).z); s_tile_v[bs+3u]=floatBitsToUint((rb).w); \
                     } \
                     barrier(); \
                     if (w_t == 0u && (h0 + (idx)) < G) { \
@@ -808,12 +989,11 @@ void main() {
                                 float sc = exp2(s_m[(w0 + k) * 2u + (idx)] - gm); \
                                 gl += lk * sc; \
                                 uint ks = (w0 + k) * 128u + (lane << 2u); \
-                                vec4 xa = vec4(uintBitsToFloat(s_tile_k[ks + 0u]), uintBitsToFloat(s_tile_k[ks + 1u]), \
-                                               uintBitsToFloat(s_tile_k[ks + 2u]), uintBitsToFloat(s_tile_k[ks + 3u])); \
-                                vec4 xb = vec4(uintBitsToFloat(s_tile_v[ks + 0u]), uintBitsToFloat(s_tile_v[ks + 1u]), \
-                                               uintBitsToFloat(s_tile_v[ks + 2u]), uintBitsToFloat(s_tile_v[ks + 3u])); \
-                                aa = fma(xa, vec4(sc), aa); \
-                                ab = fma(xb, vec4(sc), ab); \
+                                vec4 xa = vec4(uintBitsToFloat(s_tile_k[ks+0u]), uintBitsToFloat(s_tile_k[ks+1u]), \
+                                               uintBitsToFloat(s_tile_k[ks+2u]), uintBitsToFloat(s_tile_k[ks+3u])); \
+                                vec4 xb = vec4(uintBitsToFloat(s_tile_v[ks+0u]), uintBitsToFloat(s_tile_v[ks+1u]), \
+                                               uintBitsToFloat(s_tile_v[ks+2u]), uintBitsToFloat(s_tile_v[ks+3u])); \
+                                aa = fma(xa, vec4(sc), aa); ab = fma(xb, vec4(sc), ab); \
                             } \
                         } \
                         uint qh = qh0 + (idx); \
@@ -822,31 +1002,28 @@ void main() {
                             vec4 oa_f = aa * inv_l, ob_f = ab * inv_l; \
                             if ((pc.flags & 8u) != 0u) { \
                                 uint gb = qh * 512u + 256u + ob; \
-                                vec4 ga  = vec4(q_in[gb + 0u], q_in[gb + 1u], q_in[gb + 2u], q_in[gb + 3u]); \
-                                vec4 gbv = vec4(q_in[gb + 4u], q_in[gb + 5u], q_in[gb + 6u], q_in[gb + 7u]); \
-                                oa_f /= (vec4(1.0) + exp(-ga)); \
-                                ob_f /= (vec4(1.0) + exp(-gbv)); \
+                                oa_f /= (vec4(1.0) + exp(-vec4(q_in[gb+0u], q_in[gb+1u], q_in[gb+2u], q_in[gb+3u]))); \
+                                ob_f /= (vec4(1.0) + exp(-vec4(q_in[gb+4u], q_in[gb+5u], q_in[gb+6u], q_in[gb+7u]))); \
                             } \
                             uint dst = qh * 256u + ob; \
-                            a_out[dst + 0u] = oa_f.x; a_out[dst + 1u] = oa_f.y; a_out[dst + 2u] = oa_f.z; a_out[dst + 3u] = oa_f.w; \
-                            a_out[dst + 4u] = ob_f.x; a_out[dst + 5u] = ob_f.y; a_out[dst + 6u] = ob_f.z; a_out[dst + 7u] = ob_f.w; \
+                            a_out[dst+0u]=oa_f.x; a_out[dst+1u]=oa_f.y; a_out[dst+2u]=oa_f.z; a_out[dst+3u]=oa_f.w; \
+                            a_out[dst+4u]=ob_f.x; a_out[dst+5u]=ob_f.y; a_out[dst+6u]=ob_f.z; a_out[dst+7u]=ob_f.w; \
                         } else { \
                             uint sb = (qh * pc.n_splits + sp) * 258u; \
                             if (lane == 0u) { split_buf[sb] = gm; split_buf[sb + 1u] = gl; } \
                             uint dst = sb + 2u + ob; \
-                            split_buf[dst + 0u] = aa.x; split_buf[dst + 1u] = aa.y; split_buf[dst + 2u] = aa.z; split_buf[dst + 3u] = aa.w; \
-                            split_buf[dst + 4u] = ab.x; split_buf[dst + 5u] = ab.y; split_buf[dst + 6u] = ab.z; split_buf[dst + 7u] = ab.w; \
+                            split_buf[dst+0u]=aa.x; split_buf[dst+1u]=aa.y; split_buf[dst+2u]=aa.z; split_buf[dst+3u]=aa.w; \
+                            split_buf[dst+4u]=ab.x; split_buf[dst+5u]=ab.y; split_buf[dst+6u]=ab.z; split_buf[dst+7u]=ab.w; \
                         } \
                     } \
-                    barrier(); \
+                    if (do_post_bar) barrier(); \
                 }
-                MERGE_D256(0u, o0a, o0b);
-                MERGE_D256(1u, o1a, o1b);
+                MERGE_D256(0u, o0a, o0b, true);
+                MERGE_D256(1u, o1a, o1b, false);
                 #undef MERGE_D256
             }
             return;
         }
-
         // Generic path for D = 64, 512 (unchanged semantics; g_chunks = (G + 7) >> 3).
         uint g_chunks = (G + 7u) >> 3u;
         uint kvh      = blk / g_chunks;
@@ -1025,29 +1202,50 @@ void main() {
         return;
     }
 
-    // phase == 2: exact log-sum-exp reduction across pc.n_splits
+    // phase == 2: exact log-sum-exp reduction across pc.n_splits (parallel pre-weights, 0 exp2 in loop!)
     uint qh = blk;
+    uint sp_stride = D + 2u;
+    uint base_qh   = qh * pc.n_splits * sp_stride;
+    float my_m = -1e30;
+    float my_l = 0.0;
     if (tid < pc.n_splits) {
-        uint sb = (qh * pc.n_splits + tid) * (D + 2u);
-        s_m[tid] = split_buf[sb + 0u];
-        s_l[tid] = split_buf[sb + 1u];
+        uint sb = base_qh + tid * sp_stride;
+        my_m = split_buf[sb + 0u];
+        my_l = split_buf[sb + 1u];
+        s_m[tid] = my_m;
+        s_l[tid] = my_l;
     }
+    float sg_m = subgroupMax(my_m);
+    if (gl_SubgroupInvocationID == 0u) s_ksc[gl_SubgroupID] = sg_m;
     barrier();
-    float gm = -1e30;
-    for (uint s = 0u; s < pc.n_splits; ++s) gm = max(gm, s_m[s]);
+    float gm = max(max(s_ksc[0], s_ksc[1]), max(s_ksc[2], s_ksc[3]));
+    float my_sc = (tid < pc.n_splits && my_l > 0.0) ? exp2(my_m - gm) : 0.0;
+    if (tid < pc.n_splits) s_m[tid] = my_sc; // s_m[s] now holds exact weight sc_s!
+    float sg_l = subgroupAdd(my_l * my_sc);
+    if (gl_SubgroupInvocationID == 0u) s_vsc[gl_SubgroupID] = sg_l;
+    barrier();
+    float inv_gl = 1.0 / ((s_vsc[0] + s_vsc[1]) + (s_vsc[2] + s_vsc[3]) + 1e-12);
     for (uint e = tid; e < D; e += 128u) {
-        float gl = 0.0;
         float acc = 0.0;
-        for (uint s = 0u; s < pc.n_splits; ++s) {
-            float ls = s_l[s];
-            if (ls > 0.0) {
-                float sc = exp2(s_m[s] - gm);
-                gl += ls * sc;
-                uint sb = (qh * pc.n_splits + s) * (D + 2u);
-                acc = fma(split_buf[sb + 2u + e], sc, acc);
-            }
+        uint sb = base_qh + 2u + e;
+        uint s = 0u;
+        for (; s + 3u < pc.n_splits; s += 4u) {
+            float sc0 = s_m[s + 0u], sc1 = s_m[s + 1u], sc2 = s_m[s + 2u], sc3 = s_m[s + 3u];
+            float v0 = split_buf[sb];
+            float v1 = split_buf[sb + sp_stride];
+            float v2 = split_buf[sb + sp_stride * 2u];
+            float v3 = split_buf[sb + sp_stride * 3u];
+            sb += sp_stride * 4u;
+            acc = fma(v0, sc0, acc);
+            acc = fma(v1, sc1, acc);
+            acc = fma(v2, sc2, acc);
+            acc = fma(v3, sc3, acc);
         }
-        float o_val = acc / (gl + 1e-12);
+        for (; s < pc.n_splits; ++s) {
+            acc = fma(split_buf[sb], s_m[s], acc);
+            sb += sp_stride;
+        }
+        float o_val = acc * inv_gl;
         if ((pc.flags & 8u) != 0u) {
             float g_val = q_in[qh * (D * 2u) + D + e];
             o_val = o_val / (1.0 + exp(-g_val));

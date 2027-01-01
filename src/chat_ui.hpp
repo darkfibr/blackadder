@@ -154,6 +154,15 @@ header{
 }
 .model-chip .mc-name{font-family:var(--mono);font-size:11.5px;font-weight:700;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .model-chip .mc-q{font-family:var(--mono);font-size:10px;color:var(--acc);white-space:nowrap}
+.dory-bar{display:none;align-items:center;gap:4px;background:var(--panel2);border:1px solid var(--line2);border-radius:8px;padding:3px 4px}
+.dory-bar.show{display:inline-flex}
+.dory-pill{background:transparent;border:1px solid transparent;border-radius:5px;padding:3px 7px;font-family:var(--mono);font-size:10px;font-weight:700;color:var(--muted);line-height:1.1}
+.dory-pill:hover{color:var(--fg);background:var(--surface)}
+.dory-pill.on{background:var(--acc-bg);border-color:var(--acc-bd);color:var(--acc)}
+.dory-pill.think.on{background:rgba(103,178,255,.14);border-color:var(--blue-bd);color:var(--blue)}
+.dory-sep{width:1px;height:14px;background:var(--line2);margin:0 1px}
+.dory-chk{display:flex;align-items:center;gap:7px;font-family:var(--mono);font-size:10.5px;color:var(--fg);cursor:pointer}
+.dory-chk input{accent-color:var(--acc);width:14px;height:14px;margin:0}
 
 .hud{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
 .stat{background:rgba(7,10,14,.85);border:1px solid var(--line);border-radius:7px;padding:5px 8px;min-width:0;position:relative;overflow:hidden}
@@ -386,7 +395,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
         </div>
         <div class="logo-txt">
           <span class="logo-title">BLACKADDER</span>
-          <span class="logo-sub">v2.2 · VULKAN 1.2</span>
+          <span class="logo-sub">v2.7 · VULKAN 1.2</span>
         </div>
       </div>
       <button class="icon-btn acc" id="newChatBtn" type="button" title="New Chat">+ New</button>
@@ -437,7 +446,14 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
             <span class="badge info" id="mlora" style="display:none"></span>
           </div>
         </div>
-        <div class="top-right">
+        <div class="top-right" style="display:flex;align-items:center;gap:6px">
+          <div class="dory-bar" id="doryBar" title="Dory2 Dynamic Loop Depth &amp; Thinking">
+            <button class="dory-pill" type="button" data-dk="1" title="Fast K=1">K=1</button>
+            <button class="dory-pill on" type="button" data-dk="2" title="Balanced K=2">K=2</button>
+            <button class="dory-pill" type="button" data-dk="4" title="Deep K=4">K=4</button>
+            <span class="dory-sep"></span>
+            <button class="dory-pill think" type="button" id="doryThinkPill" title="Toggle <think> reasoning">THINK</button>
+          </div>
           <button class="icon-btn acc" id="ctlToggle" type="button" title="Tactical Controls">
             <span id="ctlSummary">HIGH · 8</span>
           </button>
@@ -483,7 +499,30 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
       <button class="icon-btn" id="drClose" type="button">✕</button>
     </div>
     <div class="dr-body">
-      <div class="ctl-grp">
+      <div class="ctl-grp" id="doryGrp" style="display:none">
+        <div class="ctl-lbl"><span>Dory2 Steering</span><span class="ctl-val" id="doryVal">K=2 · FAST</span></div>
+        <div class="seg" id="doryKSeg" style="grid-template-columns:repeat(4,1fr)">
+          <button type="button" data-dk="1">K=1</button>
+          <button type="button" data-dk="2">K=2</button>
+          <button type="button" data-dk="3">K=3</button>
+          <button type="button" data-dk="4">K=4</button>
+        </div>
+        <label class="dory-chk"><input type="checkbox" id="doryThinkChk"> Enable &lt;think&gt; reasoning</label>
+        <div class="slider-row">
+          <div class="ctl-lbl"><span>Think Budget</span><span class="ctl-val" id="doryTbVal">2048</span></div>
+          <select class="sel-in" id="doryTbSel">
+            <option value="0">Unlimited (0)</option>
+            <option value="512">512 tok</option>
+            <option value="1024">1024 tok</option>
+            <option value="2048" selected>2048 tok (Optimal)</option>
+            <option value="4096">4096 tok</option>
+          </select>
+        </div>
+        <label class="dory-chk"><input type="checkbox" id="doryLoopExitChk" checked> Auto-exit &lt;think&gt; scratchpad loops</label>
+        <div class="seg-note">K=2 NoThink: fast chat &amp; tools · K=4 NoThink: cyber &amp; code · K=2 + Think (2048): deep math.</div>
+      </div>
+
+      <div class="ctl-grp" id="rsGrp">
         <div class="ctl-lbl"><span>Reasoning Strength</span><span class="ctl-val" id="rsVal">HIGH · 8</span></div>
         <div class="seg" id="rsSeg">
           <button type="button" data-rs="off">OFF</button>
@@ -497,8 +536,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
 
       <div class="ctl-grp">
         <div class="slider-row">
-          <div class="ctl-lbl"><span>Temperature</span><span class="ctl-val" id="tempVal">0.20</span></div>
-          <input type="range" id="tempRng" min="0" max="2" step="0.05" value="0.2">
+          <div class="ctl-lbl"><span>Temperature</span><span class="ctl-val" id="tempVal">0.60</span></div>
+          <input type="range" id="tempRng" min="0" max="2" step="0.05" value="0.6">
         </div>
         <div class="slider-row">
           <div class="ctl-lbl"><span>Top-P</span><span class="ctl-val" id="topPVal">0.95</span></div>
@@ -656,8 +695,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   let state = {
     chats: [],
     activeId: '',
-    cfg: { rs: 'high', temp: 0.2, top_p: 0.95, max_tokens: 8192, preset: 'default', sys: '' },
-    health: { max_ctx: 32768, default_temp: 0.6, default_top_p: 0.95, supports_muse_rs: false, supports_thinking: true, vram_total_gib: 16, loras: [], loras_enabled: false, image_gen_enabled: false, image_arch: '' },
+    cfg: { rs: 'high', temp: 0.6, top_p: 0.95, max_tokens: 8192, preset: 'default', sys: '', dory_loops: 2, dory_think: false, dory_think_budget: 2048, dory_loop_exit: true },
+    health: { max_ctx: 32768, default_temp: 0.6, default_top_p: 0.95, supports_muse_rs: false, supports_thinking: true, is_dory2: false, dory_loops: 0, dory_max_loops: 4, default_think_budget: 0, default_think_loop_exit: false, vram_total_gib: 16, loras: [], loras_enabled: false, image_gen_enabled: false, image_arch: '' },
     attachments: [],
     images: [], /* [v2.0-vision] */
     visionEnabled: false,
@@ -1243,6 +1282,10 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
       if (typeof savedCfg.max_tokens === 'number') state.cfg.max_tokens = Math.max(256, Math.min(32768, savedCfg.max_tokens));
       if (typeof savedCfg.preset === 'string') state.cfg.preset = savedCfg.preset;
       if (typeof savedCfg.sys === 'string') state.cfg.sys = savedCfg.sys;
+      if (typeof savedCfg.dory_loops === 'number') state.cfg.dory_loops = Math.max(1, Math.min(4, Math.round(savedCfg.dory_loops)));
+      if (typeof savedCfg.dory_think === 'boolean') state.cfg.dory_think = savedCfg.dory_think;
+      if (typeof savedCfg.dory_think_budget === 'number') state.cfg.dory_think_budget = Math.max(0, Math.min(16384, Math.round(savedCfg.dory_think_budget)));
+      if (typeof savedCfg.dory_loop_exit === 'boolean') state.cfg.dory_loop_exit = savedCfg.dory_loop_exit;
     }
     const savedChats = lsGet(LS_CHATS, []);
     if (Array.isArray(savedChats)) state.chats = savedChats.filter(c => c && c.id && Array.isArray(c.messages));
@@ -1250,14 +1293,37 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     getActiveChat();
   }
 
+  function isDory2Model() {
+    return !!state.health.is_dory2 || String(state.health.arch || '').indexOf('dory2') === 0;
+  }
+
   function syncControlsUI() {
-    const rsInfo = RS_MAP[state.cfg.rs] || RS_MAP.high;
-    ctlSummary.textContent = rsInfo.label;
-    $('rsVal').textContent = rsInfo.label;
-    document.querySelectorAll('#rsSeg button').forEach(b => b.classList.toggle('on', b.dataset.rs === state.cfg.rs));
-    $('rsNote').textContent = state.health.supports_muse_rs
-      ? 'Muse active: sends think=' + rsInfo.think + ' and "Reasoning strength: ' + rsInfo.level + '."'
-      : 'Non-Muse template: sends think=' + rsInfo.think + ' (reasoning_strength=' + rsInfo.level + ').';
+    const isD2 = isDory2Model();
+    const dBar = $('doryBar'), dGrp = $('doryGrp'), rsGrp = $('rsGrp');
+    if (dBar) dBar.classList.toggle('show', isD2);
+    if (dGrp) dGrp.style.display = isD2 ? 'flex' : 'none';
+    if (rsGrp) rsGrp.style.display = isD2 ? 'none' : 'flex';
+    if (isD2) {
+      const k = Math.max(1, Math.min(state.health.dory_max_loops || 4, state.cfg.dory_loops || 2));
+      const dLbl = 'K=' + k + ' · ' + (state.cfg.dory_think ? ('THINK ' + (state.cfg.dory_think_budget || '∞')) : 'FAST');
+      ctlSummary.textContent = dLbl;
+      if ($('doryVal')) $('doryVal').textContent = dLbl;
+      document.querySelectorAll('#doryBar [data-dk], #doryKSeg [data-dk]').forEach(b => b.classList.toggle('on', Number(b.dataset.dk) === k));
+      if ($('doryThinkPill')) $('doryThinkPill').classList.toggle('on', !!state.cfg.dory_think);
+      if ($('doryThinkChk')) $('doryThinkChk').checked = !!state.cfg.dory_think;
+      if ($('doryLoopExitChk')) $('doryLoopExitChk').checked = !!state.cfg.dory_loop_exit;
+      if ($('doryTbVal')) $('doryTbVal').textContent = state.cfg.dory_think_budget > 0 ? String(state.cfg.dory_think_budget) : '∞';
+      const tbs = $('doryTbSel');
+      if (tbs && [...tbs.options].some(o => Number(o.value) === state.cfg.dory_think_budget)) tbs.value = String(state.cfg.dory_think_budget);
+    } else {
+      const rsInfo = RS_MAP[state.cfg.rs] || RS_MAP.high;
+      ctlSummary.textContent = rsInfo.label;
+      $('rsVal').textContent = rsInfo.label;
+      document.querySelectorAll('#rsSeg button').forEach(b => b.classList.toggle('on', b.dataset.rs === state.cfg.rs));
+      $('rsNote').textContent = state.health.supports_muse_rs
+        ? 'Muse active: sends think=' + rsInfo.think + ' and "Reasoning strength: ' + rsInfo.level + '."'
+        : 'Non-Muse template: sends think=' + rsInfo.think + ' (reasoning_strength=' + rsInfo.level + ').';
+    }
 
     $('tempRng').value = String(state.cfg.temp);
     $('tempVal').textContent = state.cfg.temp.toFixed(2);
@@ -1315,7 +1381,7 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     mname.textContent = h.model || 'BLACKADDER';
     mquant.textContent = h.quant || '';
     mcache.style.display = h.warm_cache ? 'inline-flex' : 'none';
-    mcache.textContent = h.warm_cache ? 'WARM .v10' : 'COLD';
+    mcache.textContent = h.warm_cache ? (isDory2Model() ? 'WARM D2' : 'WARM') : 'COLD';
     const shortM = String(h.model || 'BLACKADDER').split('/').pop().replace(/\.gguf$/i, '');
     inp.placeholder = window.innerWidth <= 600
       ? 'Message BLACKADDER...'
@@ -1511,8 +1577,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
   function renderHero() {
     const hero = document.createElement('div'); hero.className = 'hero';
     hero.innerHTML = '<div class="hero-badge"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#4ef2b0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7z"/><path d="M8 12l4-4 4 4-4 4z"/></svg></div>' +
-      '<h1>BLACKADDER v2.2</h1>' +
-      '<p>Tactical pure Vulkan 1.2 inference desk — hot model &amp; multi-LoRA switching, native tool calling, multi-channel reasoning drawers, and zero-dependency XSS-safe Markdown.</p>';
+      '<h1>BLACKADDER v2.8.0</h1>' +
+      '<p>Tactical pure Vulkan 1.2 inference desk — Dory2 dynamic K=1..4 loop steering, zero-drift warm disk cache, hot model &amp; multi-LoRA switching, native tool calling, and XSS-safe Markdown.</p>';
     const chips = document.createElement('div'); chips.className = 'hero-chips';
     const starters = [
       ['Security Audit', 'Audit a C++ integer overflow / bounds check pattern and give a minimal remediation diff.'],
@@ -1596,37 +1662,47 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
 
   async function startGeneration(chat) {
     if (state.activeJob || state.switching) return;
+    const isD2 = isDory2Model();
     const rsInfo = RS_MAP[state.cfg.rs] || RS_MAP.high;
+    const wantThink = isD2 ? !!state.cfg.dory_think : rsInfo.think;
     const apiMsgs = buildApiMessages(chat);
     if (!apiMsgs.length) return;
 
     const aMsg = {
       id: uid(), role: 'assistant', raw: '', content: '', ts: Date.now(),
-      thinkStarted: rsInfo.think, phase: 'prefill', pf_done: 0, pf_total: 0,
+      thinkStarted: wantThink, phase: 'prefill', pf_done: 0, pf_total: 0,
       statsText: 'Starting on GPU...', error: ''
     };
     chat.messages.push(aMsg);
     state.activeMsgId = aMsg.id;
-    state.activeThinkStarted = rsInfo.think;
+    state.activeThinkStarted = wantThink;
     saveChats(); renderChatList(); renderMessages(true);
     setRunning(true); sSt.textContent = 'START'; sTok.textContent = '0 tok';
 
     try {
+      const reqBody = {
+        messages: apiMsgs,
+        max_tokens: state.cfg.max_tokens,
+        temperature: state.cfg.temp,
+        top_p: state.cfg.top_p,
+        think: wantThink,
+        reasoning_strength: isD2 ? (wantThink ? 8 : 0) : rsInfo.level
+      };
+      if (isD2) {
+        reqBody.dory_loops = state.cfg.dory_loops || 2;
+        reqBody.think_budget = wantThink ? (state.cfg.dory_think_budget || 0) : 0;
+        reqBody.think_loop_exit = !!state.cfg.dory_loop_exit;
+        reqBody.repeat_penalty = 1.0;
+      }
+      if (state.lastImages && state.lastImages.length) reqBody.images = state.lastImages; /* [v2.0-vision] */
       const r = await apiFetch('/api/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(Object.assign({
-          messages: apiMsgs,
-          max_tokens: state.cfg.max_tokens,
-          temperature: state.cfg.temp,
-          top_p: state.cfg.top_p,
-          think: rsInfo.think,
-          reasoning_strength: rsInfo.level
-        }, (state.lastImages && state.lastImages.length) ? { images: state.lastImages } : {})) /* [v2.0-vision] */
+        body: JSON.stringify(reqBody)
       });
       const d = await r.json();
       if (!r.ok || !d.job_id) throw new Error(d.error || ('HTTP ' + r.status));
       state.activeJob = d.job_id;
-      lsSet(LS_JOB, { job_id: d.job_id, chat_id: chat.id, msg_id: aMsg.id, think: rsInfo.think });
+      lsSet(LS_JOB, { job_id: d.job_id, chat_id: chat.id, msg_id: aMsg.id, think: wantThink });
       pollOnce();
     } catch (err) {
       aMsg.error = String(err.message || err);
@@ -1688,6 +1764,8 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
         (j.tok || 0) + ' tok',
         (j.sec || 0).toFixed(1) + 's'
       ];
+      if (j.dory_loops > 0) parts.push('K=' + j.dory_loops);
+      if (j.think_forced) parts.push('think-capped');
       if (j.pf_cached > 0) parts.push('cache ' + j.pf_cached + 't');
       if (j.spec_draft > 0 && typeof j.spec_pct === 'number') parts.push('spec ' + j.spec_pct.toFixed(0) + '%');
       aMsg.statsText = parts.join(' · ');
@@ -2211,6 +2289,34 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     if (code) copyText(code.textContent || '', cp, 'Copy');
   });
 
+  // Dory2 dynamic loop depth & think controls
+  const setDoryK = k => {
+    state.cfg.dory_loops = Math.max(1, Math.min(state.health.dory_max_loops || 4, Number(k) || 2));
+    saveCfg(); syncControlsUI();
+    toast('Dory2 loop depth -> K=' + state.cfg.dory_loops);
+  };
+  if ($('doryBar')) $('doryBar').addEventListener('click', e => {
+    const b = e.target.closest('button[data-dk]');
+    if (b) { setDoryK(b.dataset.dk); return; }
+    if (e.target.closest('#doryThinkPill')) {
+      state.cfg.dory_think = !state.cfg.dory_think; saveCfg(); syncControlsUI();
+      toast('Dory2 <think> ' + (state.cfg.dory_think ? 'ON' : 'OFF'));
+    }
+  });
+  if ($('doryKSeg')) $('doryKSeg').addEventListener('click', e => {
+    const b = e.target.closest('button[data-dk]');
+    if (b) setDoryK(b.dataset.dk);
+  });
+  if ($('doryThinkChk')) $('doryThinkChk').addEventListener('change', e => {
+    state.cfg.dory_think = !!e.target.checked; saveCfg(); syncControlsUI();
+  });
+  if ($('doryTbSel')) $('doryTbSel').addEventListener('change', e => {
+    state.cfg.dory_think_budget = Math.max(0, Number(e.target.value) || 0); saveCfg(); syncControlsUI();
+  });
+  if ($('doryLoopExitChk')) $('doryLoopExitChk').addEventListener('change', e => {
+    state.cfg.dory_loop_exit = !!e.target.checked; saveCfg(); syncControlsUI();
+  });
+
   // Reasoning strength selector
   $('rsSeg').addEventListener('click', e => {
     const b = e.target.closest('button[data-rs]');
@@ -2230,6 +2336,12 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;margin:0}
     state.cfg.temp = Number((state.health.default_temp || 0.6).toFixed(2));
     state.cfg.top_p = Number((state.health.default_top_p || 0.95).toFixed(2));
     state.cfg.max_tokens = 8192;
+    if (isDory2Model()) {
+      state.cfg.dory_loops = state.health.dory_default_loops || 2;
+      state.cfg.dory_think = false;
+      state.cfg.dory_think_budget = state.health.default_think_budget || 2048;
+      state.cfg.dory_loop_exit = true;
+    }
     saveCfg(); syncControlsUI(); toast('Reset to model defaults');
   };
   $('presetRow').addEventListener('click', e => {

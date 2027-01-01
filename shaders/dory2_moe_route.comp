@@ -1,0 +1,316 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// BLACKADDER v2.8 Pure Vulkan 1.2 — All-GPU Batched MoE Router, Grouping, Indirect Schedule & Weighted Reduce (Dory2)
+// Eliminates ALL mid-layer CPU host syncs, PCIe readbacks, scalar CPU routing, and B*TK scatter-add micro-dispatches!
+//   mode 0: Batched Router GEMM [B, H] x [NE, H]^T -> rlog[B, NE] + WG(0,0) clears exp_count[0..255]
+//           Dispatch: ((NE + 3) / 4, (B + 1) / 2, 1) x 256
+//   mode 1: Batched Sigmoid/Softmax + optional Bias Top-K Router (NE <= 256, TK <= 16) + atomicAdd(exp_count[e], 1)
+//           Dispatch: (B, 1, 1) x 256
+//   mode 2: Single-WG Exclusive Prefix Sum (exp_count -> exp_off), Tile Schedule (BN=16),
+//           Indirect Dispatch Commands (Up + Down), and Index Permutations (hit_to_tok, tok_hit_idx)
+//           Dispatch: (1, 1, 1) x 256
+//   mode 3: Fused Weighted Reduce + Optional Shared Expert Add -> sub_io[b, i]
+//           Dispatch: ((H + 255) / 256, B, 1) x 256
+// Subgroup-size-agnostic for Wave32 & Wave64 (safe with or without forced Wave32).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer MiscBuf   { float misc[];    }; // router weights & optional bias
+layout(std430, binding = 1) readonly buffer InXBuf    { float x_in[];    }; // b_xn_b [B, H]
+layout(std430, binding = 2) buffer          RlogBuf   { float rlog[];    }; // b_moe_rlog [B, NE]
+layout(std430, binding = 3) buffer          MetaBuf   { uint  meta[];    }; // packed routing/grouping metadata
+layout(std430, binding = 4) buffer          IndBuf    { uint  ind[];     }; // VkDispatchIndirectCommand[2]
+layout(std430, binding = 5) readonly buffer MoeOutBuf { float moe_out[]; }; // b_moe_out [B * TK, H]
+layout(std430, binding = 6) buffer          SubBuf    { float sub_io[];  }; // b_sub_b [B, H] (shared expert in + final out)
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  B;
+    uint  H;
+    uint  MI;
+    uint  NE;              // <= 256
+    uint  TK;              // <= 16
+    uint  router_off;      // float offset in misc[] for router weights [NE, H]
+    uint  bias_off;        // float offset in misc[] for router bias [NE] (0xFFFFFFFFu = none)
+    uint  flags;           // bit0=use_sigmoid, bit1=norm_topk_prob, bit2=has_shared_expert
+    float routed_scale;
+    float norm_eps;
+    uint  off_route_exp;   // uint offset in meta[]
+    uint  off_route_wt;    // uint offset in meta[]
+    uint  off_route_rank;  // uint offset in meta[]
+    uint  off_hit_to_tok;  // uint offset in meta[]
+    uint  off_tok_hit_idx; // uint offset in meta[]
+    uint  off_tile_desc;   // uint offset in meta[]
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+} pc;
+
+shared float s_sg_val[32];
+shared uint  s_sg_idx[32];
+shared uint  s_top_idx[16];
+shared float s_top_raw[16];
+shared uint  s_scan[32];
+shared uint  s_scan_total;
+shared uint  s_exp_off[256];
+
+float safe_sigmoid(float x) {
+    return (x < -88.0) ? 0.0 : ((x > 88.0) ? 1.0 : (1.0 / (1.0 + exp(-x))));
+}
+
+float red32(float v) {
+    if (gl_SubgroupSize == 32u) {
+        return subgroupAdd(v);
+    }
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float wg_max_256(float v) {
+    float sg = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg_val[gl_SubgroupID] = sg;
+    barrier();
+    float m = -3.4028234e+38;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) m = max(m, s_sg_val[i]);
+    barrier();
+    return m;
+}
+
+float wg_sum_256(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg_val[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg_val[i];
+    barrier();
+    return tot;
+}
+
+void wg_argmax_256(float v, uint idx, out float out_v, out uint out_i) {
+    float sg_m = subgroupMax(v);
+    uint  cand = (v == sg_m) ? idx : 0xFFFFFFFFu;
+    uint  sg_i = subgroupMin(cand);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg_val[gl_SubgroupID] = sg_m;
+        s_sg_idx[gl_SubgroupID] = sg_i;
+    }
+    barrier();
+    float bv = -3.4028234e+38;
+    uint  bi = 0xFFFFFFFFu;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        float cv = s_sg_val[i];
+        uint  ci = s_sg_idx[i];
+        if (cv > bv || (cv == bv && ci < bi)) {
+            bv = cv;
+            bi = ci;
+        }
+    }
+    barrier();
+    out_v = bv;
+    out_i = bi;
+}
+
+uint wg_exclusive_scan_256(uint v, out uint total_out) {
+    uint sg_excl = subgroupExclusiveAdd(v);
+    uint sg_tot  = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_scan[gl_SubgroupID] = sg_tot;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        uint run = 0u;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            uint cur = s_scan[i];
+            s_scan[i] = run;
+            run += cur;
+        }
+        s_scan_total = run;
+    }
+    barrier();
+    total_out = s_scan_total;
+    uint res = sg_excl + s_scan[gl_SubgroupID];
+    barrier();
+    return res;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // mode 0: Batched Router GEMM [B, H] x [NE, H]^T -> rlog[B, NE] + clear exp_count[0..255]
+    if (pc.mode == 0u) {
+        if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u) {
+            meta[tid] = 0u;
+        }
+        uint rg   = tid >> 5u; // 0..7 logical 32-lane warps
+        uint lane = tid & 31u; // 0..31
+        uint e    = gl_WorkGroupID.x * 4u + (rg & 3u);
+        uint b    = gl_WorkGroupID.y * 2u + (rg >> 2u);
+        bool ok   = (e < pc.NE && b < pc.B);
+
+        float acc = 0.0;
+        if (ok) {
+            uint wbase = pc.router_off + e * pc.H;
+            uint xbase = b * pc.H;
+            for (uint j = lane; j < pc.H; j += 32u) {
+                acc = fma(misc[wbase + j], x_in[xbase + j], acc);
+            }
+        }
+        float sum = red32(acc);
+        if (ok && lane == 0u) {
+            rlog[b * pc.NE + e] = sum;
+        }
+        return;
+    }
+
+    // mode 1: Batched Top-K Router (Sigmoid/Softmax +/- Bias) + atomic expert histogram
+    if (pc.mode == 1u) {
+        uint b = gl_WorkGroupID.x;
+        if (b >= pc.B) return;
+
+        uint ne = min(pc.NE, 256u);
+        uint tk = min(min(pc.TK, ne), 16u);
+        if (tk == 0u) return;
+
+        bool use_sig  = (pc.flags & 1u) != 0u;
+        bool norm_top = (pc.flags & 2u) != 0u;
+        bool has_bias = (pc.bias_off != 0xFFFFFFFFu);
+
+        uint log_base = b * pc.NE;
+        bool alive    = (tid < ne);
+
+        float my_raw = 0.0;
+        float my_sel = -3.4028234e+38;
+
+        if (use_sig) {
+            if (alive) {
+                float l = rlog[log_base + tid];
+                my_raw = safe_sigmoid(l);
+                my_sel = has_bias ? (my_raw + misc[pc.bias_off + tid]) : my_raw;
+            }
+        } else {
+            float lv   = alive ? rlog[log_base + tid] : -3.4028234e+38;
+            float lmax = wg_max_256(lv);
+            float ev   = alive ? exp(lv - lmax) : 0.0;
+            float esum = wg_sum_256(ev);
+            if (alive) {
+                my_raw = ev / max(esum, 1e-30);
+                my_sel = has_bias ? (my_raw + misc[pc.bias_off + tid]) : my_raw;
+            }
+        }
+
+        for (uint k = 0u; k < tk; ++k) {
+            float cand_v = alive ? my_sel : -3.4028234e+38;
+            uint  cand_i = alive ? tid : 0xFFFFFFFFu;
+            float bv;
+            uint  bi;
+            wg_argmax_256(cand_v, cand_i, bv, bi);
+            if (bi < ne) {
+                if (tid == bi) {
+                    s_top_idx[k] = tid;
+                    s_top_raw[k] = my_raw;
+                    alive = false;
+                }
+            } else if (tid == 0u) {
+                s_top_idx[k] = 0u;
+                s_top_raw[k] = 0.0;
+            }
+        }
+        barrier();
+
+        if (tid < tk) {
+            float top_sum = 0.0;
+            for (uint k = 0u; k < tk; ++k) top_sum += s_top_raw[k];
+            float eps   = (pc.norm_eps > 0.0) ? pc.norm_eps : 1e-12;
+            float denom = max(top_sum, eps);
+            float rw    = s_top_raw[tid];
+            float wt    = (norm_top ? (rw / denom) : rw) * pc.routed_scale;
+            uint  e     = s_top_idx[tid];
+            uint  rk    = atomicAdd(meta[e], 1u);
+            uint  slot  = b * pc.TK + tid;
+            meta[pc.off_route_exp  + slot] = e;
+            meta[pc.off_route_wt   + slot] = floatBitsToUint(wt);
+            meta[pc.off_route_rank + slot] = rk;
+        }
+        return;
+    }
+
+    // mode 2: Single-WG Prefix Sum, BN=16 Tile Schedule, Indirect Dispatch Args & Index Permutations
+    if (pc.mode == 2u) {
+        uint ne  = min(pc.NE, 256u);
+        uint cnt = (tid < ne) ? meta[tid] : 0u;
+
+        uint total_hits = 0u;
+        uint e_off = wg_exclusive_scan_256(cnt, total_hits);
+        s_exp_off[tid] = e_off;
+        if (tid < ne) {
+            meta[256u + tid] = e_off;
+        }
+
+        uint n_tiles = (cnt + 15u) >> 4u;
+        uint total_tiles = 0u;
+        uint t_off = wg_exclusive_scan_256(n_tiles, total_tiles);
+
+        if (tid < ne) {
+            for (uint t = 0u; t < n_tiles; ++t) {
+                uint td_base  = pc.off_tile_desc + (t_off + t) * 4u;
+                uint base_hit = e_off + (t << 4u);
+                uint nb       = min(16u, cnt - (t << 4u));
+                meta[td_base + 0u] = tid;
+                meta[td_base + 1u] = base_hit;
+                meta[td_base + 2u] = nb;
+                meta[td_base + 3u] = 0u;
+            }
+        }
+
+        if (tid == 0u) {
+            // 16-byte aligned VkDispatchIndirectCommand entries: [0..2]=Up+ReLU^2, [4..6]=Down
+            ind[0u] = (pc.MI + 15u) >> 4u;
+            ind[1u] = total_tiles;
+            ind[2u] = 1u;
+            ind[3u] = total_hits;
+            ind[4u] = (pc.H + 15u) >> 4u;
+            ind[5u] = total_tiles;
+            ind[6u] = 1u;
+            ind[7u] = total_tiles;
+        }
+
+        barrier();
+
+        uint n_slots = pc.B * pc.TK;
+        if (pc.TK > 0u) {
+            for (uint slot = tid; slot < n_slots; slot += 256u) {
+                uint e  = meta[pc.off_route_exp  + slot];
+                uint rk = meta[pc.off_route_rank + slot];
+                if (e < ne) {
+                    uint hi  = s_exp_off[e] + rk;
+                    uint tok = slot / pc.TK;
+                    meta[pc.off_hit_to_tok  + hi]   = tok;
+                    meta[pc.off_tok_hit_idx + slot] = hi;
+                }
+            }
+        }
+        return;
+    }
+
+    // mode 3: Fused Weighted Scatter-Reduce + Optional Shared Expert Add -> sub_io[b, i]
+    {
+        uint i = gl_WorkGroupID.x * 256u + tid;
+        uint b = gl_WorkGroupID.y;
+        if (i >= pc.H || b >= pc.B) return;
+
+        bool has_shared = (pc.flags & 4u) != 0u;
+        uint sub_idx    = b * pc.H + i;
+        float acc       = has_shared ? sub_io[sub_idx] : 0.0;
+        uint rbase      = b * pc.TK;
+        for (uint k = 0u; k < pc.TK; ++k) {
+            uint  hi = meta[pc.off_tok_hit_idx + rbase + k];
+            float wt = uintBitsToFloat(meta[pc.off_route_wt + rbase + k]);
+            acc = fma(moe_out[hi * pc.H + i], wt, acc);
+        }
+        sub_io[sub_idx] = acc;
+    }
+}

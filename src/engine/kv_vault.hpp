@@ -31,10 +31,11 @@ namespace orochi {
 struct KvVaultPage {
     uint32_t pos_start = 0;         // First absolute sequence position in this page
     uint32_t n_toks    = 0;         // Default 16 tokens/page for surgical multi-needle recall
-    // Exact lossless 4-bit S4 Keys & Values [n_kv * n_toks * s4_stride] (4x compressed vs FP16, 0% distortion!)
+    // Exact lossless VRAM-format Keys & Values [n_kv * n_toks * kv_stride]
+    // (4-bit S4 when !kv_s8, 8-bit Q8_K32 S8 when kv_s8: zero compression compute on flush/recall!)
     std::vector<uint32_t> k_s4;
     std::vector<uint32_t> v_s4;
-    // Optional ultra-compact 2-bit Values when OROCHI_KV_VAULT_VBITS=2
+    // Optional ultra-compact 2-bit Values when OROCHI_KV_VAULT_VBITS=2 (4-bit S4 vault only)
     std::vector<uint32_t> v_s2;
 };
 
@@ -43,9 +44,11 @@ struct KvVaultLayer {
     uint32_t n_kv      = 0;
     uint32_t head_dim  = 0;
     uint32_t s4_stride = 0;         // (D/8) + (D/64) uint32 per token-head in 4-bit S4 VRAM
+    uint32_t kv_stride = 0;         // Active VRAM stride: s8_head_stride(D)=34 when kv_s8, else s4_stride
     uint32_t s2_stride = 0;         // (D/16) + (D/32) uint32 per token-head in optional 2-bit Vault RAM
     uint32_t kv_base_u32 = 0;
     uint32_t max_slots   = 0;
+    uint32_t recalled_toks = 0;     // Per-layer currently staged recall token count (safe across looped Dory2!)
     std::vector<KvVaultPage> pages;
     // Per-KV-head last recalled page indices (skip redundant PCIe uploads when Top-K unchanged!)
     std::vector<std::vector<int>> last_recalled;
@@ -54,6 +57,7 @@ struct KvVaultLayer {
 class KvVault {
 public:
     bool active = false;
+    bool kv_s8  = false;            // Lossless 8-bit Q8_K32 KV pages (34 u32/head for D=128, e.g. Dory2 NoPE)
     uint32_t sink_len      = 256u;  // Pinned initial anchor tokens in Hot VRAM
     uint32_t hot_limit     = 4096u; // Threshold where older middle tokens flush to CPU Vault
     uint32_t flush_chunk   = 1024u; // Tokens flushed per eviction (multiple of page_size)
@@ -88,6 +92,7 @@ public:
     uint32_t max_head_dim = 0;
     uint32_t max_n_kv     = 0;
     uint32_t max_s4_str   = 0;
+    uint32_t max_kv_str   = 0;
 
     static inline uint32_t s4_head_stride(uint32_t D) { return (D >> 3u) + (D >> 6u); }
     static inline uint32_t s8_head_stride(uint32_t D) { return (D >> 2u) + (D >> 6u); }
@@ -169,7 +174,7 @@ public:
 
         if (lcp == old_len) return old_len;
 
-        if (C.has_deltanet || C.n_lin_layers > 0 || C.has_mamba2 || C.n_mamba2_layers > 0 || C.has_ple ||
+        if (C.has_deltanet || C.n_lin_layers > 0 || C.has_mamba2 || C.n_mamba2_layers > 0 || C.has_gdp || C.has_ple ||
             C.has_sparse_indexer || kv_vault_active || mtp_active) {
             return 0u;
         }
@@ -198,7 +203,7 @@ public:
                                                 size_t start_pos,
                                                 size_t written_end) {
         if (start_pos == 0u) return false;
-        if (C.has_mamba2 || C.n_mamba2_layers > 0 || C.has_deltanet || C.n_lin_layers > 0 ||
+        if (C.has_mamba2 || C.n_mamba2_layers > 0 || C.has_gdp || C.has_deltanet || C.n_lin_layers > 0 ||
             C.has_ple || C.has_sparse_indexer) {
             return false;
         }
@@ -227,12 +232,59 @@ public:
         bool     ssbo_overflow   = false;
     };
 
+    // Exact 64-bit Dory2 KV cache layout builder (last_loop: physical '*' layers; per_loop: virtual '*' @ max_loops).
+    static KvLayerLayout build_dory2_kv_layout(const ModelConfig& C, uint32_t full_slots,
+                                               uint64_t max_ssbo_bytes, bool use_s8) {
+        KvLayerLayout out;
+        const int n_slots = C.dory_kv_slot_count();
+        out.base_u32.assign((size_t)std::max(0, n_slots), 0u);
+        out.max_slots.assign((size_t)std::max(0, n_slots), full_slots);
+        const uint32_t d   = (uint32_t)std::max(64, C.head_dim);
+        const uint32_t nkv = (uint32_t)std::max(1, C.num_key_value_heads);
+        const uint64_t hs  = (uint64_t)((use_s8 && d == 128u) ? s8_head_stride(d) : s4_head_stride(d));
+        const uint64_t layer_u32 = (uint64_t)nkv * (uint64_t)full_slots * hs;
+        uint64_t tot_u32 = 0ULL;
+        if (C.dory_kv_last_loop) {
+            for (int p = 0; p < C.num_hidden_layers; ++p) {
+                if (!C.dory_is_attn_phys(p)) continue;
+                if (tot_u32 > (uint64_t)UINT32_MAX || tot_u32 + layer_u32 > (uint64_t)UINT32_MAX) {
+                    out.u32_overflow = true;
+                }
+                out.base_u32[(size_t)p] = (uint32_t)tot_u32;
+                tot_u32 += layer_u32;
+            }
+        } else {
+            const int rec_span = C.dory_n_recurrent * C.dory_max_loops;
+            const int rec_mod  = std::max(1, C.dory_n_recurrent);
+            for (int v = 0; v < n_slots; ++v) {
+                int p = (v < C.dory_n_input) ? v
+                      : (v < C.dory_n_input + rec_span)
+                            ? (C.dory_n_input + (v - C.dory_n_input) % rec_mod)
+                            : (C.dory_n_input + C.dory_n_recurrent + (v - C.dory_n_input - rec_span));
+                if (!C.dory_is_attn_phys(p)) continue;
+                if (tot_u32 > (uint64_t)UINT32_MAX || tot_u32 + layer_u32 > (uint64_t)UINT32_MAX) {
+                    out.u32_overflow = true;
+                }
+                out.base_u32[(size_t)v] = (uint32_t)tot_u32;
+                tot_u32 += layer_u32;
+            }
+        }
+        out.total_u32      = tot_u32;
+        out.per_buf_bytes  = std::max<uint64_t>(256ULL, tot_u32 * 4ULL);
+        out.total_kv_bytes = out.per_buf_bytes * 2ULL;
+        out.ssbo_overflow  = (max_ssbo_bytes > 0ULL) && (out.per_buf_bytes > max_ssbo_bytes);
+        return out;
+    }
+
     // Exact 64-bit 4-bit S4 / 8-bit S8 KV cache layout builder + overflow / Vulkan SSBO limit verifier.
     // Includes optional extra FullAttn slot (blk.<L>) when include_mtp is true.
     static KvLayerLayout build_kv_layer_layout(const ModelConfig& C, uint32_t full_slots,
                                                bool include_mtp, uint64_t max_ssbo_bytes,
                                                int mtp_head_dim_override = 0, int mtp_n_kv_override = 0,
                                                bool kv_s8 = false) {
+        if (C.is_dory2 && !include_mtp) {
+            return build_dory2_kv_layout(C, full_slots, max_ssbo_bytes, kv_s8);
+        }
         KvLayerLayout out;
         const int n_slots_vec = C.num_hidden_layers + (include_mtp ? 1 : 0);
         out.base_u32.assign((size_t)std::max(0, n_slots_vec), 0u);
@@ -345,7 +397,8 @@ public:
             return (pb <= max_ssbo) && ((pb / 4ULL) <= (uint64_t)UINT32_MAX);
         };
 
-        uint64_t vault_vram = estimate_vram_bytes(C, in.vault_hot_cap);
+        const bool dory2_s8_vault = C.is_dory2 && (C.head_dim == 128);
+        uint64_t vault_vram = estimate_vram_bytes(C, in.vault_hot_cap, dory2_s8_vault);
         uint64_t vault_cap  = std::min<uint64_t>(384ULL * 1048576ULL, in.total_vram_bytes / 12ULL);
         bool vault_eligible = !in.kvh_env_set && !C.is_decision_model && allow_vault &&
                               (uint32_t)p.max_ctx > in.vault_hot_limit &&
@@ -488,7 +541,10 @@ public:
         return std::min(C.num_experts, (int)(per_l / std::max<uint64_t>(1ULL, exp_one)));
     }
 
-    static uint64_t estimate_vram_bytes(const ModelConfig& C, uint32_t hot_cap_slots) {
+    static uint64_t estimate_vram_bytes(const ModelConfig& C, uint32_t hot_cap_slots, bool use_s8 = false) {
+        if (C.is_dory2) {
+            return build_dory2_kv_layout(C, hot_cap_slots, 0ULL, use_s8).total_kv_bytes;
+        }
         uint64_t tot_u32 = 0;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             if (!C.has_kv_cache_layer(li)) continue;
@@ -497,27 +553,38 @@ public:
             uint32_t slots = (C.is_sliding_layer(li) && C.sliding_window > 0)
                            ? swa_ring_slots((uint32_t)C.sliding_window, hot_cap_slots)
                            : hot_cap_slots;
-            tot_u32 += (uint64_t)nkv * (uint64_t)slots * (uint64_t)s4_head_stride(d);
+            uint64_t hs = (uint64_t)((use_s8 && d == 128u) ? s8_head_stride(d) : s4_head_stride(d));
+            tot_u32 += (uint64_t)nkv * (uint64_t)slots * hs;
         }
         return std::max<uint64_t>(256ULL, tot_u32 * 4ULL) * 2ULL; // K + V
     }
 
+    static inline bool dory2_is_recurrent_revisit(const ModelConfig& C, int loop_k) {
+        return C.is_dory2 && C.dory_kv_last_loop && (loop_k > 0) && (loop_k < C.dory_num_loops);
+    }
+
     void init_layers(const ModelConfig& C,
                      const std::vector<uint32_t>& kv_base_u32,
-                     const std::vector<uint32_t>& kv_max_slots) {
+                     const std::vector<uint32_t>& kv_max_slots,
+                     bool use_s8 = false) {
+        kv_s8 = use_s8;
+        if (kv_s8) v_bits = 8u;
         layer_to_vault.assign(C.num_hidden_layers, -1);
         layers.clear();
         max_head_dim = 0;
         max_n_kv = 0;
         max_s4_str = 0;
+        max_kv_str = 0;
         for (int li = 0; li < C.num_hidden_layers; ++li) {
             if (!C.has_kv_cache_layer(li)) continue;
             if (C.is_sliding_layer(li) && C.sliding_window > 0) continue; // sliding layers already bounded
+            if ((size_t)li >= kv_base_u32.size() || (size_t)li >= kv_max_slots.size()) continue;
             KvVaultLayer vl;
             vl.layer_idx   = li;
             vl.n_kv        = (uint32_t)C.layer_n_kv(li);
             vl.head_dim    = (uint32_t)C.layer_head_dim(li);
             vl.s4_stride   = s4_head_stride(vl.head_dim);
+            vl.kv_stride   = (kv_s8 && vl.head_dim == 128u) ? s8_head_stride(vl.head_dim) : vl.s4_stride;
             vl.s2_stride   = s2_head_stride(vl.head_dim);
             vl.kv_base_u32 = kv_base_u32[li];
             vl.max_slots   = kv_max_slots[li];
@@ -525,10 +592,73 @@ public:
             if (vl.head_dim > max_head_dim) max_head_dim = vl.head_dim;
             if (vl.n_kv > max_n_kv) max_n_kv = vl.n_kv;
             if (vl.s4_stride > max_s4_str) max_s4_str = vl.s4_stride;
+            if (vl.kv_stride > max_kv_str) max_kv_str = vl.kv_stride;
             layer_to_vault[li] = (int)layers.size();
             layers.push_back(std::move(vl));
         }
         reset();
+    }
+
+    // Dory2 Vault layer initialization (maps C.dory_kv_slot(virt_il) -> KvVaultLayer index).
+    // Supports both last_loop (6 physical '*' layers) and per_loop (virtual '*' layers @ max_loops).
+    void init_dory2(const ModelConfig& C,
+                    const std::vector<uint32_t>& kv_base_u32,
+                    const std::vector<uint32_t>& kv_max_slots,
+                    bool use_s8) {
+        kv_s8 = use_s8 && (C.head_dim == 128);
+        if (kv_s8) v_bits = 8u; // Lossless Q8_K32 pages (never downgrade to 2-bit)
+        const int n_slots = C.dory_kv_slot_count();
+        layer_to_vault.assign((size_t)std::max(0, n_slots), -1);
+        layers.clear();
+        max_head_dim = 0;
+        max_n_kv = 0;
+        max_s4_str = 0;
+        max_kv_str = 0;
+        const uint32_t d   = (uint32_t)std::max(64, C.head_dim);
+        const uint32_t nkv = (uint32_t)std::max(1, C.num_key_value_heads);
+        const uint32_t s4s = s4_head_stride(d);
+        const uint32_t kvs = kv_s8 ? s8_head_stride(d) : s4s;
+        const uint32_t s2s = s2_head_stride(d);
+        const int rec_span = C.dory_n_recurrent * C.dory_max_loops;
+        const int rec_mod  = std::max(1, C.dory_n_recurrent);
+        for (int slot = 0; slot < n_slots; ++slot) {
+            int p = C.dory_kv_last_loop ? slot
+                  : ((slot < C.dory_n_input) ? slot
+                  :  (slot < C.dory_n_input + rec_span)
+                         ? (C.dory_n_input + (slot - C.dory_n_input) % rec_mod)
+                         : (C.dory_n_input + C.dory_n_recurrent + (slot - C.dory_n_input - rec_span)));
+            if (!C.dory_is_attn_phys(p)) continue;
+            if ((size_t)slot >= kv_base_u32.size() || (size_t)slot >= kv_max_slots.size()) continue;
+            KvVaultLayer vl;
+            vl.layer_idx   = slot;
+            vl.n_kv        = nkv;
+            vl.head_dim    = d;
+            vl.s4_stride   = s4s;
+            vl.kv_stride   = kvs;
+            vl.s2_stride   = s2s;
+            vl.kv_base_u32 = kv_base_u32[(size_t)slot];
+            vl.max_slots   = kv_max_slots[(size_t)slot];
+            vl.last_recalled.assign(vl.n_kv, {});
+            if (vl.head_dim > max_head_dim) max_head_dim = vl.head_dim;
+            if (vl.n_kv > max_n_kv) max_n_kv = vl.n_kv;
+            if (vl.s4_stride > max_s4_str) max_s4_str = vl.s4_stride;
+            if (vl.kv_stride > max_kv_str) max_kv_str = vl.kv_stride;
+            layer_to_vault[(size_t)slot] = (int)layers.size();
+            layers.push_back(std::move(vl));
+        }
+        reset();
+    }
+
+    uint64_t staging_bytes_required() const {
+        uint64_t flush_u32 = 0ULL;
+        uint64_t recall_u32 = 0ULL;
+        for (const auto& vl : layers) {
+            const uint64_t kvs = (uint64_t)(vl.kv_stride ? vl.kv_stride : vl.s4_stride);
+            flush_u32 += (uint64_t)vl.n_kv * (uint64_t)flush_chunk * kvs;
+            uint64_t r1 = (uint64_t)vl.n_kv * (uint64_t)(recall_top_k * page_size) * kvs;
+            if (r1 > recall_u32) recall_u32 = r1;
+        }
+        return std::max<uint64_t>(256ULL, std::max(flush_u32, recall_u32) * 4ULL);
     }
 
     void reset() {
@@ -538,6 +668,7 @@ public:
         decode_ticks_since_recall = 0u;
         fresh_decode_tokens = 0u;
         for (auto& vl : layers) {
+            vl.recalled_toks = 0u;
             vl.pages.clear();
             for (auto& lr : vl.last_recalled) lr.clear();
         }
@@ -679,6 +810,132 @@ public:
 #endif
     }
 
+    // Dequantize one lossless 8-bit Q8_K32 S8 token-head [s8_head_stride(D) uint32] -> float[D].
+    // Matches shaders/attn_gqa_step.comp & attn_gqa_prefill.comp (flags bit 9, 34 u32 for D=128).
+    static inline void dequant_s8_tok(const uint32_t* __restrict__ src, uint32_t D, float* __restrict__ out) {
+        if (D < 64u || (D & 63u) != 0u || D > 512u) return;
+        const uint32_t n_q_w  = D >> 2u;
+        const uint32_t n_sc_w = D >> 6u;
+        const uint32_t ng     = D >> 5u;
+        float sc[16];
+        for (uint32_t i = 0; i < n_sc_w; ++i) {
+            uint32_t pw = src[n_q_w + i];
+            sc[i * 2u + 0u] = fp16_to_f32((uint16_t)(pw & 0xFFFFu));
+            sc[i * 2u + 1u] = fp16_to_f32((uint16_t)(pw >> 16u));
+        }
+        const int8_t* kb = reinterpret_cast<const int8_t*>(src);
+        for (uint32_t g = 0; g < ng; ++g) {
+            const float s = sc[g];
+            const uint32_t base = g << 5u;
+            for (uint32_t i = 0; i < 32u; ++i) out[base + i] = (float)kb[base + i] * s;
+        }
+    }
+
+    // Quantize float[D] -> lossless 8-bit Q8_K32 S8 token-head [s8_head_stride(D) uint32]
+    // Matches shaders/attn_gqa_step.comp Phase 0 bit-for-bit.
+    static inline void quant_f32_to_s8(const float* __restrict__ src, uint32_t D, uint32_t* __restrict__ dst) {
+        if (D < 64u || (D & 63u) != 0u || D > 512u) return;
+        const uint32_t n_q_w  = D >> 2u;
+        const uint32_t n_sc_w = D >> 6u;
+        const uint32_t ng     = D >> 5u;
+        uint16_t sc16[16];
+        for (uint32_t g = 0; g < ng; ++g) {
+            const float* xv = src + (g << 5u);
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                float a = std::fabs(xv[i]);
+                if (a > amax) amax = a;
+            }
+            const float sc  = std::max(1e-7f, std::min(65504.0f, amax / 127.0f));
+            const float inv = 1.0f / sc;
+            sc16[g] = f32_to_fp16(sc);
+            uint32_t* dw = dst + (g << 3u);
+            for (uint32_t w = 0; w < 8u; ++w) {
+                const uint32_t o = w << 2u;
+                uint32_t b0 = (uint32_t)(uint8_t)(int8_t)std::max(-127, std::min(127, (int)std::lrintf(xv[o + 0u] * inv)));
+                uint32_t b1 = (uint32_t)(uint8_t)(int8_t)std::max(-127, std::min(127, (int)std::lrintf(xv[o + 1u] * inv)));
+                uint32_t b2 = (uint32_t)(uint8_t)(int8_t)std::max(-127, std::min(127, (int)std::lrintf(xv[o + 2u] * inv)));
+                uint32_t b3 = (uint32_t)(uint8_t)(int8_t)std::max(-127, std::min(127, (int)std::lrintf(xv[o + 3u] * inv)));
+                dw[w] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+        }
+        for (uint32_t i = 0; i < n_sc_w; ++i) {
+            dst[n_q_w + i] = (uint32_t)sc16[i * 2u] | ((uint32_t)sc16[i * 2u + 1u] << 16u);
+        }
+    }
+
+    // Exact AVX2+F16C max_{g in 0..G-1} (q_g · k_tok) directly over lossless Q8_K32 S8 k_tok.
+    // Keeps query vectors in exact FP32 (zero Q-quantization error; handles arbitrary G cleanly).
+    static inline float max_g_dot_k_s8(const uint32_t* __restrict__ k_s8, uint32_t D, uint32_t G,
+                                       const float* __restrict__ qf_base) {
+        if (G == 0u || D < 64u || (D & 63u) != 0u || D > 512u) return -1e30f;
+        const uint32_t ng     = D >> 5u; // 4 groups for D=128
+        const uint32_t n_q_w  = D >> 2u; // 32 uint32 for D=128
+        const uint32_t n_sc_w = D >> 6u; // 2 uint32 for D=128
+        const int8_t*  kb     = reinterpret_cast<const int8_t*>(k_s8);
+        alignas(32) float ksc_arr[16];
+        for (uint32_t i = 0; i < n_sc_w; ++i) {
+            uint32_t pw = k_s8[n_q_w + i];
+#if defined(__AVX2__) && defined(__F16C__)
+            ksc_arr[i * 2u + 0u] = _cvtsh_ss((uint16_t)(pw & 0xFFFFu));
+            ksc_arr[i * 2u + 1u] = _cvtsh_ss((uint16_t)(pw >> 16u));
+#else
+            ksc_arr[i * 2u + 0u] = fp16_to_f32((uint16_t)(pw & 0xFFFFu));
+            ksc_arr[i * 2u + 1u] = fp16_to_f32((uint16_t)(pw >> 16u));
+#endif
+        }
+#if defined(__AVX2__)
+        float best = -1e30f;
+        for (uint32_t g0 = 0; g0 < G; g0 += 8u) {
+            const uint32_t gc = std::min<uint32_t>(8u, G - g0);
+            __m256 acc[8];
+            for (uint32_t i = 0; i < gc; ++i) acc[i] = _mm256_setzero_ps();
+            for (uint32_t g = 0; g < ng; ++g) {
+                const int8_t* kg = kb + (g << 5u);
+                const __m256 k0  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kg +  0))));
+                const __m256 k1  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kg +  8))));
+                const __m256 k2  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kg + 16))));
+                const __m256 k3  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kg + 24))));
+                const __m256 vsc = _mm256_set1_ps(ksc_arr[g]);
+                const uint32_t goff = g << 5u;
+                for (uint32_t i = 0; i < gc; ++i) {
+                    const float* qg = qf_base + (size_t)(g0 + i) * D + goff;
+                    __m256 p = _mm256_mul_ps(k0, _mm256_loadu_ps(qg +  0));
+                    p = _mm256_fmadd_ps(k1, _mm256_loadu_ps(qg +  8), p);
+                    p = _mm256_fmadd_ps(k2, _mm256_loadu_ps(qg + 16), p);
+                    p = _mm256_fmadd_ps(k3, _mm256_loadu_ps(qg + 24), p);
+                    acc[i] = _mm256_fmadd_ps(p, vsc, acc[i]);
+                }
+            }
+            for (uint32_t i = 0; i < gc; ++i) {
+                __m128 hi = _mm256_extractf128_ps(acc[i], 1);
+                __m128 lo = _mm256_castps256_ps128(acc[i]);
+                __m128 s  = _mm_add_ps(lo, hi);
+                s = _mm_hadd_ps(s, s);
+                s = _mm_hadd_ps(s, s);
+                float dot = _mm_cvtss_f32(s);
+                if (dot > best) best = dot;
+            }
+        }
+        return best;
+#else
+        float best = -1e30f;
+        for (uint32_t gq = 0; gq < G; ++gq) {
+            const float* qv = qf_base + (size_t)gq * D;
+            float dot = 0.0f;
+            for (uint32_t g = 0; g < ng; ++g) {
+                const float sc = ksc_arr[g];
+                const uint32_t base = g << 5u;
+                float gsum = 0.0f;
+                for (uint32_t i = 0; i < 32u; ++i) gsum += qv[base + i] * (float)kb[base + i];
+                dot += gsum * sc;
+            }
+            if (dot > best) best = dot;
+        }
+        return best;
+#endif
+    }
+
     // Optional 2-bit asymmetric compression for ultra-low-RAM mode (OROCHI_KV_VAULT_VBITS=2)
     static inline void quant_f32_to_s2(const float* src, uint32_t D, uint32_t* dst) {
         uint32_t n_q_w = D >> 4u;
@@ -755,19 +1012,22 @@ public:
         }
     }
 
-    // Pure-memcpy flush of host-staged chunk into 16-token lossless 4-bit S4 CPU Vault pages!
+    // Pure-memcpy flush of host-staged chunk into 16-token lossless S4 or S8 CPU Vault pages!
     void compress_staged_chunk(CpuPool& pool, uint64_t chunk_abs_pos0, uint32_t n_chunk) {
         const uint32_t* stg_k = (const uint32_t*)b_stg_k.mapped;
         const uint32_t* stg_v = (const uint32_t*)b_stg_v.mapped;
+        if (!stg_k || !stg_v || page_size == 0u) return;
         const uint32_t n_pages_add = n_chunk / page_size;
+        if (n_pages_add == 0u) return;
         const size_t nL = layers.size();
-        const bool use_v2 = (v_bits == 2u);
+        const bool use_v2 = (!kv_s8 && v_bits == 2u);
 
         std::vector<size_t> layer_stg_off(nL, 0);
         size_t cur = 0;
         for (size_t i = 0; i < nL; ++i) {
+            const uint32_t kvs = layers[i].kv_stride ? layers[i].kv_stride : layers[i].s4_stride;
             layer_stg_off[i] = cur;
-            cur += (size_t)layers[i].n_kv * (size_t)n_chunk * (size_t)layers[i].s4_stride;
+            cur += (size_t)layers[i].n_kv * (size_t)n_chunk * (size_t)kvs;
         }
         std::vector<size_t> base_page(nL, 0);
         for (size_t i = 0; i < nL; ++i) {
@@ -779,8 +1039,8 @@ public:
             float vtmp[512];
             for (size_t idx = (size_t)tid; idx < nL; idx += (size_t)nt) {
                 auto& vl = layers[idx];
-                const uint32_t D = vl.head_dim;
-                const uint32_t s4s = vl.s4_stride;
+                const uint32_t D   = vl.head_dim;
+                const uint32_t kvs = vl.kv_stride ? vl.kv_stride : vl.s4_stride;
                 const uint32_t s2s = vl.s2_stride;
                 const uint32_t* lk = stg_k + layer_stg_off[idx];
                 const uint32_t* lv = stg_v + layer_stg_off[idx];
@@ -788,22 +1048,22 @@ public:
                     auto& pg = vl.pages[base_page[idx] + p];
                     pg.pos_start = (uint32_t)(chunk_abs_pos0 + (uint64_t)p * page_size);
                     pg.n_toks    = page_size;
-                    pg.k_s4.resize((size_t)vl.n_kv * page_size * s4s);
+                    pg.k_s4.resize((size_t)vl.n_kv * page_size * kvs);
                     if (use_v2) pg.v_s2.resize((size_t)vl.n_kv * page_size * s2s);
-                    else        pg.v_s4.resize((size_t)vl.n_kv * page_size * s4s);
+                    else        pg.v_s4.resize((size_t)vl.n_kv * page_size * kvs);
 
                     for (uint32_t h = 0; h < vl.n_kv; ++h) {
-                        const uint32_t* hk = lk + (size_t)h * n_chunk * s4s + (size_t)(p * page_size) * s4s;
-                        const uint32_t* hv = lv + (size_t)h * n_chunk * s4s + (size_t)(p * page_size) * s4s;
-                        uint32_t* dk = pg.k_s4.data() + (size_t)h * page_size * s4s;
-                        std::memcpy(dk, hk, (size_t)page_size * s4s * sizeof(uint32_t));
+                        const uint32_t* hk = lk + (size_t)h * n_chunk * kvs + (size_t)(p * page_size) * kvs;
+                        const uint32_t* hv = lv + (size_t)h * n_chunk * kvs + (size_t)(p * page_size) * kvs;
+                        uint32_t* dk = pg.k_s4.data() + (size_t)h * page_size * kvs;
+                        std::memcpy(dk, hk, (size_t)page_size * kvs * sizeof(uint32_t));
                         if (!use_v2) {
-                            uint32_t* dv = pg.v_s4.data() + (size_t)h * page_size * s4s;
-                            std::memcpy(dv, hv, (size_t)page_size * s4s * sizeof(uint32_t));
+                            uint32_t* dv = pg.v_s4.data() + (size_t)h * page_size * kvs;
+                            std::memcpy(dv, hv, (size_t)page_size * kvs * sizeof(uint32_t));
                         } else {
                             uint32_t* dv2 = pg.v_s2.data() + (size_t)h * page_size * s2s;
                             for (uint32_t t = 0; t < page_size; ++t) {
-                                dequant_s4_tok(hv + (size_t)t * s4s, D, vtmp);
+                                dequant_s4_tok(hv + (size_t)t * kvs, D, vtmp);
                                 quant_f32_to_s2(vtmp, D, dv2 + (size_t)t * s2s);
                             }
                         }
@@ -829,51 +1089,58 @@ public:
         const uint32_t D = vl.head_dim;
         const uint32_t G = n_q / std::max(1u, vl.n_kv);
         const uint32_t ng = D >> 5u;
-        const uint32_t s4s = vl.s4_stride;
+        const uint32_t kvs = vl.kv_stride ? vl.kv_stride : vl.s4_stride;
         const uint32_t s2s = vl.s2_stride;
         const uint32_t out_toks = K * page_size;
-        const bool use_v2 = (v_bits == 2u);
+        const bool is_s8 = kv_s8;
+        const bool use_v2 = (!is_s8 && v_bits == 2u);
         uint32_t* stg_k = (uint32_t*)b_stg_k.mapped;
         uint32_t* stg_v = (uint32_t*)b_stg_v.mapped;
+        if (!stg_k || !stg_v) return 0u;
 
         // Fast path: entire Vault fits in VRAM recall slots -> zero scoring needed!
         if (K == np) {
             for (uint32_t h = 0; h < vl.n_kv; ++h) {
                 std::vector<int> picked(np);
                 for (uint32_t p = 0; p < np; ++p) picked[p] = (int)p;
-                if (vl.last_recalled[h] == picked && recalled_len == out_toks) continue;
+                if (vl.last_recalled[h] == picked && vl.recalled_toks == out_toks) continue;
                 if (h < 64u) changed_mask |= (1ULL << h);
                 vl.last_recalled[h] = std::move(picked);
-                uint32_t* dst_hk = stg_k + (size_t)h * out_toks * s4s;
-                uint32_t* dst_hv = stg_v + (size_t)h * out_toks * s4s;
+                uint32_t* dst_hk = stg_k + (size_t)h * out_toks * kvs;
+                uint32_t* dst_hv = stg_v + (size_t)h * out_toks * kvs;
                 for (uint32_t k = 0; k < np; ++k) {
                     const auto& pg = vl.pages[k];
-                    const uint32_t* src_k = pg.k_s4.data() + (size_t)h * page_size * s4s;
-                    std::memcpy(dst_hk + (size_t)(k * page_size) * s4s, src_k, (size_t)page_size * s4s * sizeof(uint32_t));
+                    const uint32_t* src_k = pg.k_s4.data() + (size_t)h * page_size * kvs;
+                    std::memcpy(dst_hk + (size_t)(k * page_size) * kvs, src_k, (size_t)page_size * kvs * sizeof(uint32_t));
                     if (!use_v2) {
-                        const uint32_t* src_v = pg.v_s4.data() + (size_t)h * page_size * s4s;
-                        std::memcpy(dst_hv + (size_t)(k * page_size) * s4s, src_v, (size_t)page_size * s4s * sizeof(uint32_t));
+                        const uint32_t* src_v = pg.v_s4.data() + (size_t)h * page_size * kvs;
+                        std::memcpy(dst_hv + (size_t)(k * page_size) * kvs, src_v, (size_t)page_size * kvs * sizeof(uint32_t));
                     } else {
                         const uint32_t* src_v = pg.v_s2.data() + (size_t)h * page_size * s2s;
                         for (uint32_t t = 0; t < page_size; ++t)
-                            dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * page_size + t) * s4s);
+                            dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * page_size + t) * kvs);
                     }
                 }
             }
+            vl.recalled_toks = out_toks;
             return out_toks;
         }
 
-        // Copy rotated Q once into L1-resident memory and quantize once for exact AVX2+F16C S4 scoring
+        // Copy Q once into L1-resident memory (quantize to int8 only for 4-bit S4 Vault)
         std::vector<float> q_local((size_t)n_q * D);
         std::memcpy(q_local.data(), q_rot, q_local.size() * sizeof(float));
-        std::vector<int8_t> qx((size_t)n_q * D);
-        std::vector<float>  qs((size_t)n_q * ng);
-        std::vector<float>  qb((size_t)n_q * ng);
-        for (uint32_t qh = 0; qh < n_q; ++qh) {
-            quant_q_for_s4_kv(q_local.data() + (size_t)qh * D, D,
-                              qx.data() + (size_t)qh * D,
-                              qs.data() + (size_t)qh * ng,
-                              qb.data() + (size_t)qh * ng);
+        std::vector<int8_t> qx;
+        std::vector<float>  qs, qb;
+        if (!is_s8) {
+            qx.resize((size_t)n_q * D);
+            qs.resize((size_t)n_q * ng);
+            qb.resize((size_t)n_q * ng);
+            for (uint32_t qh = 0; qh < n_q; ++qh) {
+                quant_q_for_s4_kv(q_local.data() + (size_t)qh * D, D,
+                                  qx.data() + (size_t)qh * D,
+                                  qs.data() + (size_t)qh * ng,
+                                  qb.data() + (size_t)qh * ng);
+            }
         }
 
         // Score ALL (h, p) pairs across ALL CPU threads (100% thread utilization!)
@@ -884,15 +1151,22 @@ public:
             for (uint32_t hp = (uint32_t)tid; hp < total_hp; hp += (uint32_t)nt) {
                 uint32_t h = hp / np;
                 uint32_t p = hp - h * np;
-                const int8_t* qx_h = qx.data() + (size_t)(h * G) * D;
-                const float*  qs_h = qs.data() + (size_t)(h * G) * ng;
-                const float*  qb_h = qb.data() + (size_t)(h * G) * ng;
-                const float*  qf_h = q_local.data() + (size_t)(h * G) * D;
-                const uint32_t* pk = vl.pages[p].k_s4.data() + (size_t)h * page_size * s4s;
+                const float* qf_h = q_local.data() + (size_t)(h * G) * D;
+                const uint32_t* pk = vl.pages[p].k_s4.data() + (size_t)h * page_size * kvs;
                 float best_tok = -1e30f;
-                for (uint32_t t = 0; t < page_size; ++t) {
-                    float sc = max_g_dot_k_s4(pk + (size_t)t * s4s, D, G, qx_h, qs_h, qb_h, qf_h);
-                    if (sc > best_tok) best_tok = sc;
+                if (is_s8) {
+                    for (uint32_t t = 0; t < page_size; ++t) {
+                        float sc = max_g_dot_k_s8(pk + (size_t)t * kvs, D, G, qf_h);
+                        if (sc > best_tok) best_tok = sc;
+                    }
+                } else {
+                    const int8_t* qx_h = qx.data() + (size_t)(h * G) * D;
+                    const float*  qs_h = qs.data() + (size_t)(h * G) * ng;
+                    const float*  qb_h = qb.data() + (size_t)(h * G) * ng;
+                    for (uint32_t t = 0; t < page_size; ++t) {
+                        float sc = max_g_dot_k_s4(pk + (size_t)t * kvs, D, G, qx_h, qs_h, qb_h, qf_h);
+                        if (sc > best_tok) best_tok = sc;
+                    }
                 }
                 page_scores[hp] = best_tok;
             }
@@ -916,26 +1190,27 @@ public:
             }
             std::sort(picked.begin(), picked.end());
 
-            if (vl.last_recalled[h] == picked && recalled_len == out_toks) continue;
+            if (vl.last_recalled[h] == picked && vl.recalled_toks == out_toks) continue;
 
             if (h < 64u) changed_mask |= (1ULL << h);
             vl.last_recalled[h] = picked;
-            uint32_t* dst_hk = stg_k + (size_t)h * out_toks * s4s;
-            uint32_t* dst_hv = stg_v + (size_t)h * out_toks * s4s;
+            uint32_t* dst_hk = stg_k + (size_t)h * out_toks * kvs;
+            uint32_t* dst_hv = stg_v + (size_t)h * out_toks * kvs;
             for (uint32_t k = 0; k < K; ++k) {
                 const auto& pg = vl.pages[picked[k]];
-                const uint32_t* src_k = pg.k_s4.data() + (size_t)h * page_size * s4s;
-                std::memcpy(dst_hk + (size_t)(k * page_size) * s4s, src_k, (size_t)page_size * s4s * sizeof(uint32_t));
+                const uint32_t* src_k = pg.k_s4.data() + (size_t)h * page_size * kvs;
+                std::memcpy(dst_hk + (size_t)(k * page_size) * kvs, src_k, (size_t)page_size * kvs * sizeof(uint32_t));
                 if (!use_v2) {
-                    const uint32_t* src_v = pg.v_s4.data() + (size_t)h * page_size * s4s;
-                    std::memcpy(dst_hv + (size_t)(k * page_size) * s4s, src_v, (size_t)page_size * s4s * sizeof(uint32_t));
+                    const uint32_t* src_v = pg.v_s4.data() + (size_t)h * page_size * kvs;
+                    std::memcpy(dst_hv + (size_t)(k * page_size) * kvs, src_v, (size_t)page_size * kvs * sizeof(uint32_t));
                 } else {
                     const uint32_t* src_v = pg.v_s2.data() + (size_t)h * page_size * s2s;
                     for (uint32_t t = 0; t < page_size; ++t)
-                        dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * page_size + t) * s4s);
+                        dequant_s2_to_s4(src_v + (size_t)t * s2s, D, dst_hv + (size_t)(k * page_size + t) * kvs);
                 }
             }
         }
+        vl.recalled_toks = out_toks;
 
         if (debug_recall && fresh_decode_tokens < 4u && (vi == 0 || vi == (int)layers.size() / 2 || vi == (int)layers.size() - 1)) {
             printf("[KV-VAULT DBG L%d tok=%u] np=%u top_score=%.2f top6_pos=[", li, fresh_decode_tokens, np, debug_top_score_h0);

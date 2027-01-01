@@ -1,5 +1,5 @@
 // lm_sampler.inc — Two-stage LM head projection and top-k/top-p/min-p token sampling
-    int cpu_lm_sample_gpu_topk(const float* x, const uint32_t* topk_pairs_u32, int n_cand) {
+    int cpu_lm_sample_gpu_topk(const float* x, const uint32_t* topk_pairs_u32, int n_cand, bool scores_are_exact = false) {
         const auto& C = model.cfg;
         int H = C.hidden_size, V = C.vocab_size;
         for (int i = 0; i < H; ++i) {
@@ -20,16 +20,18 @@
             fprintf(stderr, "[OROCHI ERR] GPU lm_topk returned zero finite candidates!\n");
             std::exit(1);
         }
-        for (int eid : C.eos_token_ids) {
-            if (eid < 0 || eid >= V) continue;
-            bool seen = false;
-            for (const auto& pr : top) if (pr.second == eid) { seen = true; break; }
-            if (!seen) top.push_back({0.0f, eid});
+        if (!scores_are_exact) {
+            for (int eid : C.eos_token_ids) {
+                if (eid < 0 || eid >= V) continue;
+                bool seen = false;
+                for (const auto& pr : top) if (pr.second == eid) { seen = true; break; }
+                if (!seen) top.push_back({0.0f, eid});
+            }
         }
-        return finish_lm_rerank_and_sample(x, top);
+        return finish_lm_rerank_and_sample(x, top, scores_are_exact);
     }
 
-    int cpu_lm_sample(const float* x, const float* precomputed_scores = nullptr) {
+    int cpu_lm_sample(const float* x, const float* precomputed_scores = nullptr, bool scores_are_exact = false) {
         const auto& C = model.cfg;
         int H = C.hidden_size, V = C.vocab_size;
         for (int i = 0; i < H; ++i) {
@@ -135,13 +137,13 @@
             fprintf(stderr, "[OROCHI ERR] All LM stage-1 scores are non-finite (NaN/Inf)!\n");
             std::exit(1);
         }
-        return finish_lm_rerank_and_sample(x, top);
+        return finish_lm_rerank_and_sample(x, top, scores_are_exact && precomputed_scores != nullptr);
     }
 
-    int finish_lm_rerank_and_sample(const float* x, std::vector<std::pair<float, int>>& top) {
+    int finish_lm_rerank_and_sample(const float* x, std::vector<std::pair<float, int>>& top, bool scores_are_exact = false) {
         const auto& C = model.cfg;
         int H = C.hidden_size;
-        const uint16_t* lmp = model.lm_bf16_ptr();
+        const uint16_t* lmp = scores_are_exact ? nullptr : model.lm_bf16_ptr();
         const size_t n_top = top.size();
         float exact_sc_stk[256];
         std::vector<float> exact_sc_vec;
@@ -174,7 +176,9 @@
                 exact_sc[i] = sc_v;
             }
         };
-        if ((int)n_top <= lm_st_max || pool.n_threads <= 1) {
+        if (scores_are_exact) {
+            for (size_t i = 0; i < n_top; ++i) exact_sc[i] = top[i].first;
+        } else if ((int)n_top <= lm_st_max || pool.n_threads <= 1) {
             rerank_range(0, 1);
         } else {
             pool.run([&](int tid, int nt) { rerank_range((size_t)tid, (size_t)nt); });

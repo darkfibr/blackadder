@@ -694,6 +694,10 @@ static bool load_tokenizer_from_gguf(const std::string& spec, BpeTokenizer& tok)
     return true;
 }
 
+} // namespace gguf
+#include "engine/dory2_loader.hpp"
+namespace gguf {
+
 static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     C = ModelConfig{};
     std::string arch = idx.get_s("general.architecture", "");
@@ -807,7 +811,16 @@ static bool build_config_from_gguf(const GgufIndex& idx, ModelConfig& C) {
     // GGUF converters already bake (1 + w) into RMSNorm tensors for Qwen3.5 / Gemma!
     C.one_plus_w_norm = false;
 
-    // Hybrid Mamba-2 (Nemotron-H / Nemotron-Cascade-3 `nemotron_h_moe`) vs DeltaNet + Full Attention auto-detection
+    // Hybrid Mamba-2 (Nemotron-H / Nemotron-Cascade-3 `nemotron_h_moe`) vs Dory2.0 GDP vs DeltaNet + Full Attention
+    if (arch == "dory2") {
+        if (!parse_dory2_config_from_gguf(idx, C)) return false;
+        C.default_temp  = (float)idx.get_f("general.sampling.temp", 1.0);
+        C.default_top_p = (float)idx.get_f("general.sampling.top_p", 0.95);
+        C.bos_token_id  = (int)idx.get_i("tokenizer.ggml.bos_token_id", 1);
+        int eos_id = (int)idx.get_i("tokenizer.ggml.eos_token_id", 11);
+        if (eos_id >= 0) C.eos_token_ids.push_back(eos_id);
+        return C.hidden_size > 0 && C.num_hidden_layers > 0 && C.vocab_size > 0;
+    }
     const bool is_nemotron_h_arch = (arch == "nemotron_h_moe" || arch == "nemotron_h");
     if (is_nemotron_h_arch) {
         C.is_nemotron_h = true;
@@ -1168,6 +1181,9 @@ static bool jit_load_gguf(const std::string& spec, uint64_t vram_budget_bytes,
     if (!open_gguf_index(spec, false, idx)) return false;
     if (!build_config_from_gguf(idx, out.cfg)) return false;
     out.raw_model_bytes = idx.total_file_bytes;
+    if (out.cfg.is_dory2) {
+        return jit_load_dory2_gguf(idx, out, max_slab_bytes, lora_raw_specs, vram_budget_bytes, use_cache);
+    }
 
     // Deterministic VRAM cache bucketing (512 MiB >= 4 GiB, else 256 MiB)
     {

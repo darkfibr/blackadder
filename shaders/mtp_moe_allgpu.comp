@@ -364,7 +364,12 @@ void main() {
             uint dsb0 = pc.exp_base_s32 + slot * pc.exp_one_s32 + pc.off_ds_s32 + row0 * num_sw;
             uint hb   = (k * pc.MI) >> 2u;
             float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-            for (uint g = lane; g < num_g; g += 32u) {
+            bool is_p64 = (num_g >= 64u) && ((num_g & 63u) == 0u);
+            uint mask_w = (num_g >= 512u) ? 15u : ((num_g >= 256u) ? 7u : ((num_g >= 128u) ? 3u : 1u));
+            uint p_off  = is_p64 ? ((gl_WorkGroupID.x & mask_w) * 32u) : 0u;
+            for (uint g0 = lane; g0 < num_g; g0 += 32u) {
+                uint g = g0 + p_off;
+                if (is_p64 && g >= num_g) g -= num_g;
                 uint xb = hb + (g << 3u);
                 vec4 x0 = eh_v4[xb + 0u]; vec4 x1 = eh_v4[xb + 1u];
                 vec4 x2 = eh_v4[xb + 2u]; vec4 x3 = eh_v4[xb + 3u];

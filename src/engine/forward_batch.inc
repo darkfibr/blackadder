@@ -106,6 +106,11 @@
             return;
         }
         const auto& C = model.cfg;
+        if (C.is_dory2 && skip_lm) {
+            prefill_dory2(tok_ids, B, pos0, nullptr);
+            if (out_match_end) *out_match_end = std::max(0, B - 1);
+            return;
+        }
         int H = C.hidden_size, V = C.vocab_size;
         int max_b = (all_gpu_batch_active && skip_lm) ? MAX_PREFILL_B : MAX_SPEC_B;
         if (B > max_b) {
@@ -992,7 +997,7 @@
         out_emitted.clear();
         const auto& C = model.cfg;
         bool vault_block = kv_vault.active && (kv_vault.has_vault_pages() || kv_vault.hot_len + (uint32_t)MAX_NGRAM_B > kv_vault.hot_limit);
-        if (!ngram_spec_enabled || C.has_mamba2 || !(all_gpu_batch_active || C.is_moe) || samp_temp > 1e-4f || vault_block || ngram_cooldown > 0 || max_rem <= 2) {
+        if (!ngram_spec_enabled || C.has_mamba2 || C.is_dory2 || !(all_gpu_batch_active || C.is_moe) || samp_temp > 1e-4f || vault_block || ngram_cooldown > 0 || max_rem <= 2) {
             if (ngram_cooldown > 0) ngram_cooldown--;
             out_emitted.push_back(step(cur_tok, pos_cur, false));
             ngram_step_fallbacks++;
@@ -1088,6 +1093,11 @@
             return;
         }
         const auto& C = model.cfg;
+        if (C.is_dory2) {
+            prefill_dory2(tok_ids, B, pos0, nullptr);
+            if (out_match_end) *out_match_end = std::max(0, B - 1);
+            return;
+        }
         if (!C.is_moe || (B <= 1 && !opt_img_embd && !opt_mrope)) {
             int match_end = std::max(0, B - 1);
             for (int b = 0; b < B; ++b) {

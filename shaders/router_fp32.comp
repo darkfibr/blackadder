@@ -2,9 +2,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Pure Vulkan 1.2 GPU MoE Router [256, 2048] + Shared Expert Gate [1, 2048]
-// Runs in ~5 us on GPU VRAM (saves ~4.7 ms/tok of CPU DRAM bandwidth!)
-// Writes logits[0..255] to io[2048..2303] and sh_gate_dot to io[2304].
+// Pure Vulkan 1.2 GPU MoE Router [NE, H] + optional Shared Expert Gate [1, H] [v2.8-turbo]
+// [v2.8-perf] 2x-unrolled coalesced 128-bit vec4 loads (H%256==0) + vec4 (H%4==0) + odd-H scalar fallback.
+// Writes logits[0..NE-1] to io[H..H+NE-1] and sh_gate_dot to io[H+NE]. Exact 3-binding / 16B PC ABI.
 layout(local_size_x = 128) in;
 
 layout(std430, binding = 0) readonly buffer Misc  { float misc[]; };
@@ -27,8 +27,33 @@ void main() {
     float acc = 0.0;
     if (active_row) {
         uint base = (row < pc.n_exp) ? (pc.router_off_f32 + row * pc.H) : pc.shg_off_f32;
-        for (uint i = lane; i < pc.H; i += 32u) {
-            acc = fma(misc[base + i], x[i], acc);
+        if ((pc.H & 255u) == 0u) {
+            uint H4 = pc.H >> 2u;
+            for (uint v = lane; v < H4; v += 64u) {
+                uint i0 = v << 2u;
+                uint i1 = (v + 32u) << 2u;
+                uint b0 = base + i0;
+                uint b1 = base + i1;
+                vec4 w0 = vec4(misc[b0], misc[b0 + 1u], misc[b0 + 2u], misc[b0 + 3u]);
+                vec4 w1 = vec4(misc[b1], misc[b1 + 1u], misc[b1 + 2u], misc[b1 + 3u]);
+                vec4 x0 = vec4(x[i0],    x[i0 + 1u],    x[i0 + 2u],    x[i0 + 3u]);
+                vec4 x1 = vec4(x[i1],    x[i1 + 1u],    x[i1 + 2u],    x[i1 + 3u]);
+                acc = fma(w0.x, x0.x, fma(w0.y, x0.y, fma(w0.z, x0.z, fma(w0.w, x0.w, acc))));
+                acc = fma(w1.x, x1.x, fma(w1.y, x1.y, fma(w1.z, x1.z, fma(w1.w, x1.w, acc))));
+            }
+        } else if ((pc.H & 3u) == 0u) {
+            uint H4 = pc.H >> 2u;
+            for (uint v = lane; v < H4; v += 32u) {
+                uint i = v << 2u;
+                uint b = base + i;
+                vec4 wv = vec4(misc[b], misc[b + 1u], misc[b + 2u], misc[b + 3u]);
+                vec4 xv = vec4(x[i],    x[i + 1u],    x[i + 2u],    x[i + 3u]);
+                acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+            }
+        } else {
+            for (uint i = lane; i < pc.H; i += 32u) {
+                acc = fma(misc[base + i], x[i], acc);
+            }
         }
     }
     acc = subgroupAdd(acc);

@@ -380,13 +380,24 @@ static inline bool constant_time_eq(const std::string& a, const std::string& b) 
     }
 }
 
-static inline void parse_reasoning_params(const std::string& body, bool& out_think, int& out_rs) {
+static inline void parse_reasoning_params(const std::string& body, bool& out_think, int& out_rs,
+                                          bool* out_explicit = nullptr) {
     bool has_think = false;
     bool think_val = false;
     if (parse_json_bool_field(body, "think", think_val)) {
         has_think = true;
     } else if (parse_json_bool_field(body, "enable_thinking", think_val)) {
         has_think = true;
+    } else {
+        // [v2.7.1] Standard OpenAI/vLLM/SGLang nested chat_template_kwargs.enable_thinking
+        std::string ctk_raw;
+        if (parse_json_raw_field(body, "chat_template_kwargs", ctk_raw) &&
+            !ctk_raw.empty() && ctk_raw[0] == '{') {
+            if (parse_json_bool_field(ctk_raw, "enable_thinking", think_val) ||
+                parse_json_bool_field(ctk_raw, "think", think_val)) {
+                has_think = true;
+            }
+        }
     }
 
     int rs = -1;
@@ -439,6 +450,7 @@ static inline void parse_reasoning_params(const std::string& body, bool& out_thi
     }
 
     out_rs = rs;
+    if (out_explicit) *out_explicit = (has_think || rs >= 0);
     if (rs == 0) {
         out_think = false;
     } else if (rs > 0) {
@@ -555,6 +567,31 @@ static std::string cf_trim_ws_inline(const std::string& x) {
 static std::string format_chat_msgs(const BpeTokenizer& tok, const ModelConfig& C,
                                     const std::vector<std::pair<std::string, std::string>>& msgs,
                                     bool enable_think = false, int reasoning_strength = -1) {
+    if (C.model_type == "dory2" || C.is_dory2) {
+        std::string sys_msg;
+        size_t start_m = 0;
+        if (!msgs.empty() && (msgs[0].first == "system" || msgs[0].first == "developer")) {
+            sys_msg = msgs[0].second;
+            start_m = 1;
+        }
+        std::string s = "<|im_start|>system\n" + sys_msg + "<|im_end|>\n";
+        for (size_t i = start_m; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.first == "assistant") {
+                std::string content = m.second;
+                if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+                s += "<|im_start|>assistant\n" + cf_trim_ws_inline(content) + "<|im_end|>\n";
+            } else {
+                std::string role = (m.first == "developer") ? "system" : (m.first == "tool" ? "user" : m.first);
+                s += "<|im_start|>" + role + "\n" + m.second + "<|im_end|>\n";
+            }
+        }
+        bool eff_think = (reasoning_strength == 0) ? false : enable_think;
+        s += eff_think ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>";
+        return s;
+    }
     if (is_nemotron_cascade_template(tok, C)) {
         std::string s = (tok.token_to_id("<s>") >= 0) ? "<s>" : "";
         std::string sys_msg;
@@ -1873,6 +1910,35 @@ static std::string format_chat_msgs_ex(const BpeTokenizer& tok,
                                        int reasoning_strength = -1) {
     const bool tools_active = !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
 
+    // 0b. NVIDIA-Nemotron-Labs-Dory2.0-4B (dory2): exact chat_template.jinja
+    //     (no leading <s>, tool_response wrapped inside <|im_start|>user, trailing \n after <think>)
+    if (C.model_type == "dory2" || C.is_dory2) {
+        std::string sys_msg;
+        size_t start_m = 0;
+        if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
+            sys_msg = msgs[0].content;
+            start_m = 1;
+        }
+        std::string s = "<|im_start|>system\n" + sys_msg;
+        if (tools_active) {
+            if (!sys_msg.empty()) s += "\n\n";
+            s += cf_nemotron_render_tools_block(tools, tool_choice);
+        }
+        s += "<|im_end|>\n";
+        std::string body = cf_nemotron_render_message_range(msgs, start_m, enable_think, reasoning_strength);
+        // Adapt Cascade-3 helper differences to exact Dory2 chat_template.jinja
+        size_t p = 0;
+        while ((p = body.find("<|im_start|>tool\n", p)) != std::string::npos) {
+            body.replace(p, 17, "<|im_start|>user\n");
+            p += 17;
+        }
+        if (body.size() >= 7 && body.compare(body.size() - 7, 7, "<think>") == 0) {
+            body.push_back('\n');
+        }
+        s += body;
+        return s;
+    }
+
     // 0. Nemotron-Labs-Cascade-3 (nemotron_h_moe): exact chat_template.jinja + BOS <s>
     if (is_nemotron_cascade_template(tok, C)) {
         std::string s = (tok.token_to_id("<s>") >= 0) ? "<s>" : "";
@@ -2127,6 +2193,18 @@ static inline bool format_chat_suffix_ex(const BpeTokenizer& tok,
     if (start_idx >= msgs.size()) return false;
     const bool tools_active = !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
 
+    if (C.model_type == "dory2" || C.is_dory2) {
+        std::string s = prev_ended_with_eos ? "\n" : "<|im_end|>\n";
+        std::string body = cf_nemotron_render_message_range(msgs, start_idx, enable_think, reasoning_strength);
+        size_t p = 0;
+        while ((p = body.find("<|im_start|>tool\n", p)) != std::string::npos) {
+            body.replace(p, 17, "<|im_start|>user\n");
+            p += 17;
+        }
+        if (body.size() >= 7 && body.compare(body.size() - 7, 7, "<think>") == 0) body.push_back('\n');
+        out_suffix = s + body;
+        return true;
+    }
     if (is_nemotron_cascade_template(tok, C)) {
         std::string s = prev_ended_with_eos ? "\n" : "<|im_end|>\n";
         s += cf_nemotron_render_message_range(msgs, start_idx, enable_think, reasoning_strength);
@@ -2775,6 +2853,48 @@ static inline bool cf_parse_qwen_tool_call_inner(const std::string& inner_raw,
     return true;
 }
 
+// [v2.7.1] Scan s[start..limit) for the earliest "<tool_call>" that parses as a valid
+// Qwen JSON/XML tool call without prose inside the tag opening. Used ONLY when <think>
+// was never closed before EOF / stop tag so valid <tool_call> blocks aren't swallowed.
+static inline size_t cf_find_valid_qwen_tool_call(const std::string& s,
+                                                  size_t start,
+                                                  size_t limit,
+                                                  const std::vector<ToolDef>& tools) {
+    size_t scan = start;
+    while (scan < limit) {
+        size_t p_tc = s.find("<tool_call>", scan);
+        if (p_tc == std::string::npos || p_tc >= limit) return std::string::npos;
+        size_t inner_start = p_tc + 11;
+        size_t te = s.find("</tool_call>", inner_start);
+        size_t end_bound = (te != std::string::npos && te < limit) ? te : limit;
+        // If another <tool_call> opens before this candidate closes, skip to the tighter one
+        size_t nested = s.find("<tool_call>", inner_start);
+        if (nested != std::string::npos && nested < end_bound) {
+            scan = nested;
+            continue;
+        }
+        size_t first_nw = inner_start;
+        while (first_nw < end_bound &&
+               (s[first_nw] == ' ' || s[first_nw] == '\n' || s[first_nw] == '\r' || s[first_nw] == '\t')) {
+            ++first_nw;
+        }
+        if (first_nw < end_bound) {
+            char c = s[first_nw];
+            if (c == '<' || c == '{' || c == '[' || c == '`') {
+                std::string inner = (te != std::string::npos && te < limit)
+                    ? s.substr(inner_start, te - inner_start)
+                    : strip_trailing_ctl_tags(s.substr(inner_start, limit - inner_start));
+                std::vector<ToolCall> probe;
+                if (cf_parse_qwen_tool_call_inner_multi(inner, tools, probe) && !probe.empty()) {
+                    return p_tc;
+                }
+            }
+        }
+        scan = inner_start;
+    }
+    return std::string::npos;
+}
+
 static ParsedAssistantOutput parse_qwen_assistant_output(const std::string& raw,
                                                          const std::vector<ToolDef>& tools = {},
                                                          bool think_started = false) {
@@ -2799,6 +2919,15 @@ static ParsedAssistantOutput parse_qwen_assistant_output(const std::string& raw,
             size_t p_ch = raw.find("<channel|>", pos);
             size_t best = std::min(p_th, p_ch);
             if (best == std::string::npos) {
+                // [v2.7.1] Unclosed <think> recovery: if </think> was omitted before a valid <tool_call>,
+                // split reasoning cleanly at the first valid <tool_call> so tool dispatch succeeds.
+                size_t p_tc = cf_find_valid_qwen_tool_call(raw, pos, raw.size(), tools);
+                if (p_tc != std::string::npos) {
+                    out.reasoning.append(raw, pos, p_tc - pos);
+                    pos = p_tc;
+                    in_think = false;
+                    continue;
+                }
                 out.reasoning.append(raw, pos, raw.size() - pos);
                 break;
             }
@@ -3216,7 +3345,7 @@ struct ChatStreamParser {
 
     void step_qwen_stream(const std::string& chunk, StreamDelta& out, bool eof) {
         static const char* const kThinkCloseTags[] = {
-            "</think>", "<channel|>", "<|im_end|>", "<|eot|>", "<|end_of_text|>", "<turn|>"
+            "</think>", "<channel|>", "<tool_call>", "<|im_end|>", "<|eot|>", "<|end_of_text|>", "<turn|>"
         };
         static const char* const kVisOpenTags[] = {
             "<tool_call>", "<think>", "<|channel>thought", "<|im_end|>", "<|eot|>", "<|end_of_text|>", "<turn|>"
@@ -3243,18 +3372,53 @@ struct ChatStreamParser {
                 size_t p_ctl = find_earliest_ctl(ctl_len);
                 size_t best = std::min({p_th, p_ch, p_ctl});
                 if (best != std::string::npos) {
+                    if (best == p_th || best == p_ch) {
+                        if (best > 0) out.reasoning.append(qwen_buf, 0, best);
+                        qwen_buf.erase(0, best + ((best == p_th) ? 8 : 10));
+                        qwen_in_think = false;
+                        continue;
+                    }
+                    // [v2.7.1] Control/stop tag reached inside unclosed <think>: recover valid <tool_call>
+                    size_t p_tc = cf_find_valid_qwen_tool_call(qwen_buf, 0, best, tools);
+                    if (p_tc != std::string::npos) {
+                        if (p_tc > 0) out.reasoning.append(qwen_buf, 0, p_tc);
+                        qwen_buf.erase(0, p_tc);
+                        qwen_in_think = false;
+                        continue;
+                    }
                     if (best > 0) out.reasoning.append(qwen_buf, 0, best);
-                    if (best == p_th) { qwen_buf.erase(0, best + 8); qwen_in_think = false; }
-                    else if (best == p_ch) { qwen_buf.erase(0, best + 10); qwen_in_think = false; }
-                    else { qwen_buf.erase(0, best + ctl_len); }
+                    qwen_buf.erase(0, best + ctl_len);
                     continue;
                 }
                 if (eof) {
+                    size_t p_tc = cf_find_valid_qwen_tool_call(qwen_buf, 0, qwen_buf.size(), tools);
+                    if (p_tc != std::string::npos) {
+                        if (p_tc > 0) out.reasoning.append(qwen_buf, 0, p_tc);
+                        qwen_buf.erase(0, p_tc);
+                        qwen_in_think = false;
+                        continue;
+                    }
                     out.reasoning += strip_trailing_ctl_tags(std::move(qwen_buf));
                     qwen_buf.clear();
                     break;
                 }
-                size_t hold = partial_prefix_tail(qwen_buf, kThinkCloseTags, 6);
+                // Hold from the first "<tool_call>" inside unclosed <think> until </think>, stop tag, or EOF
+                size_t p_tc_hold = qwen_buf.find("<tool_call>");
+                if (p_tc_hold != std::string::npos) {
+                    if (p_tc_hold > 0) {
+                        out.reasoning.append(qwen_buf, 0, p_tc_hold);
+                        qwen_buf.erase(0, p_tc_hold);
+                    }
+                    if (qwen_buf.size() > 32768) {
+                        size_t next_tc = qwen_buf.find("<tool_call>", 11);
+                        size_t flush_n = (next_tc != std::string::npos) ? next_tc : 11;
+                        out.reasoning.append(qwen_buf, 0, flush_n);
+                        qwen_buf.erase(0, flush_n);
+                        continue;
+                    }
+                    break;
+                }
+                size_t hold = partial_prefix_tail(qwen_buf, kThinkCloseTags, 7);
                 if (qwen_buf.size() > hold) {
                     out.reasoning.append(qwen_buf, 0, qwen_buf.size() - hold);
                     qwen_buf.erase(0, qwen_buf.size() - hold);

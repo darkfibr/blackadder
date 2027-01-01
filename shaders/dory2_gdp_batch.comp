@@ -1,0 +1,306 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// BLACKADDER v2.4 Pure Vulkan 1.2 — Batched Rectangular Gated DeltaProduct (Dory 2.0)
+// Keeps S[64, 32] resident in scalar VGPRs s00..s15 across the ENTIRE B-token x m-substep loop!
+// Reads S ONCE, writes S ONCE (0 spills, 128-byte coalesced Wave32 row accesses).
+//   mode 0: GDP recurrence across t=0..B-1 (writes raw sub-step m-1 to Out[t * vd])
+//           Dispatch: (n_v_heads, 1, 1) x local_size_x=128
+//   mode 1: Out = rmsnorm_group(Out * silu(Z), vd / n_k_heads, rms_eps) * ssm_norm (in-place)
+//           Dispatch: (n_k_heads, B, 1) x local_size_x=128
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) buffer          StateBuf { float S[]; };    // [n_gdp_virt * H_v * S_k * S_v] row-major [S_k, S_v]
+layout(std430, binding = 1) readonly buffer QKVAct   { float qkv[]; };  // [B * conv_dim]: [v(m*vd), k(m*kd), q(kd)]
+layout(std430, binding = 2) readonly buffer ZBuf     { float Z[]; };    // [B * vd]
+layout(std430, binding = 3) readonly buffer ABBuf    { float ab[]; };   // a_raw[a_off + t*H_v + hv], b_raw[b_off + (t*m+s)*H_v + hv]
+layout(std430, binding = 4) readonly buffer Misc     { float misc[]; }; // ssm_a[H_v], dt_bias[H_v], ssm_norm[vd]
+layout(std430, binding = 5) buffer          OutBuf   { float Out[]; };  // [B * vd]
+
+layout(push_constant) uniform PC {
+    uint mode;       // 0 = GDP recurrence, 1 = silu(Z) -> grouped RMSNorm -> * ssm_norm
+    uint lin_idx;    // virtual GDP layer index (0..n_gdp_virt-1)
+    uint n_k_heads;  // 8
+    uint n_v_heads;  // 96 (GQA map: hk = hv / (H_v / H_k))
+    uint sk;         // 64
+    uint sv;         // 32
+    uint m_hh;       // 3
+    uint B;          // >= 1
+    uint a_off;      // float offset in ABBuf
+    uint b_off;      // float offset in ABBuf
+    uint ssm_a_off;  // float offset in Misc
+    uint dtb_off;    // float offset in Misc
+    uint norm_off;   // float offset in Misc
+    float rms_eps;   // 1e-5
+    float q_scale;   // 1.0 / sqrt(sk) = 0.125
+    uint flags;      // bit0=0: ssm_a already -exp(A_log) (GGUF); bit0=1: raw A_log (apply -exp)
+} pc;
+
+shared float s_k[64];
+shared float s_q[64];
+shared float s_vp[4][32];
+shared float s_od[4][32];
+shared float s_red[8];
+
+float wg_sum_128(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_red[i];
+    barrier();
+    return tot;
+}
+
+float safe_silu(float x) {
+    return (x < -88.0) ? 0.0 : (x / (1.0 + exp(-x)));
+}
+
+float safe_softplus(float x) {
+    return (x > 20.0) ? x : ((x < -80.0) ? 0.0 : log(1.0 + exp(x)));
+}
+
+float safe_sigmoid(float x) {
+    return (x < -88.0) ? 0.0 : (1.0 / (1.0 + exp(-x)));
+}
+
+void run_grouped_rmsnorm(uint tid) {
+    uint g = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (g >= pc.n_k_heads || t >= pc.B) return;
+
+    uint vd = pc.n_v_heads * pc.sv;
+    uint group_size = vd / pc.n_k_heads;
+    uint g_base = t * vd + g * group_size;
+
+    float vals[4];
+    float ss = 0.0;
+    if (group_size <= 512u) {
+        uint n_it = (group_size + 127u) >> 7u;
+        for (uint it = 0u; it < n_it; ++it) {
+            uint i = it * 128u + tid;
+            float v = 0.0;
+            if (i < group_size) {
+                uint idx = g_base + i;
+                v = Out[idx] * safe_silu(Z[idx]);
+                ss = fma(v, v, ss);
+            }
+            vals[it] = v;
+        }
+        float inv_rms = inversesqrt(wg_sum_128(ss) / float(group_size) + pc.rms_eps);
+        for (uint it = 0u; it < n_it; ++it) {
+            uint i = it * 128u + tid;
+            if (i < group_size) {
+                uint idx = g_base + i;
+                Out[idx] = vals[it] * inv_rms * misc[pc.norm_off + g * group_size + i];
+            }
+        }
+        return;
+    }
+
+    for (uint i = tid; i < group_size; i += 128u) {
+        uint idx = g_base + i;
+        float v = Out[idx] * safe_silu(Z[idx]);
+        Out[idx] = v;
+        ss = fma(v, v, ss);
+    }
+    float inv_rms = inversesqrt(wg_sum_128(ss) / float(group_size) + pc.rms_eps);
+    for (uint i = tid; i < group_size; i += 128u) {
+        uint idx = g_base + i;
+        Out[idx] = Out[idx] * inv_rms * misc[pc.norm_off + g * group_size + i];
+    }
+}
+
+void run_gdp_generic(uint hv, uint tid) {
+    uint sk = pc.sk;
+    uint sv = pc.sv;
+    uint hk = hv / (pc.n_v_heads / pc.n_k_heads);
+    uint kd = pc.n_k_heads * sk;
+    uint vd = pc.n_v_heads * sv;
+    uint conv_dim = pc.m_hh * vd + (pc.m_hh + 1u) * kd;
+    uint s_base = (pc.lin_idx * pc.n_v_heads + hv) * sk * sv;
+
+    float ssm_a = misc[pc.ssm_a_off + hv];
+    if ((pc.flags & 1u) != 0u) ssm_a = -exp(ssm_a);
+    float dtb = misc[pc.dtb_off + hv];
+
+    for (uint t = 0u; t < pc.B; ++t) {
+        uint qkv_t = t * conv_dim;
+        float g0 = safe_softplus(ab[pc.a_off + t * pc.n_v_heads + hv] + dtb) * ssm_a;
+        float decay0 = exp(g0);
+
+        uint q_off = qkv_t + pc.m_hh * vd + pc.m_hh * kd + hk * sk;
+        float q_ss = 0.0;
+        for (uint r = tid; r < sk; r += 128u) {
+            float qv = qkv[q_off + r];
+            q_ss = fma(qv, qv, q_ss);
+        }
+        float q_inv = inversesqrt(wg_sum_128(q_ss) + 1e-6) * pc.q_scale;
+
+        for (uint s = 0u; s < pc.m_hh; ++s) {
+            uint v_off = qkv_t + s * vd + hv * sv;
+            uint k_off = qkv_t + pc.m_hh * vd + s * kd + hk * sk;
+            float beta = safe_sigmoid(ab[pc.b_off + (t * pc.m_hh + s) * pc.n_v_heads + hv]);
+            float decay = (s == 0u) ? decay0 : 1.0;
+
+            float k_ss = 0.0;
+            for (uint r = tid; r < sk; r += 128u) {
+                float kv = qkv[k_off + r];
+                k_ss = fma(kv, kv, k_ss);
+            }
+            float k_inv = inversesqrt(wg_sum_128(k_ss) + 1e-6);
+
+            if (tid < sv) {
+                float vp = 0.0;
+                for (uint r = 0u; r < sk; ++r) {
+                    uint si = s_base + r * sv + tid;
+                    float sv_rc = S[si] * decay;
+                    S[si] = sv_rc;
+                    vp = fma(sv_rc, qkv[k_off + r] * k_inv, vp);
+                }
+                float delta = beta * (qkv[v_off + tid] - vp);
+                float od = 0.0;
+                for (uint r = 0u; r < sk; ++r) {
+                    uint si = s_base + r * sv + tid;
+                    float sv_rc = fma(qkv[k_off + r] * k_inv, delta, S[si]);
+                    S[si] = sv_rc;
+                    if (s + 1u == pc.m_hh) {
+                        od = fma(sv_rc, qkv[q_off + r] * q_inv, od);
+                    }
+                }
+                if (s + 1u == pc.m_hh) {
+                    Out[t * vd + hv * sv + tid] = od;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 1u) {
+        run_grouped_rmsnorm(tid);
+        return;
+    }
+
+    uint hv = gl_WorkGroupID.x;
+    if (hv >= pc.n_v_heads) return;
+
+    if (pc.sk != 64u || pc.sv != 32u) {
+        run_gdp_generic(hv, tid);
+        return;
+    }
+
+    uint c  = tid & 31u;
+    uint rb = tid >> 5u;          // 0..3
+    uint r0 = rb << 4u;           // 0, 16, 32, 48
+
+    uint gqa = pc.n_v_heads / pc.n_k_heads;
+    uint hk  = hv / gqa;
+    uint kd  = pc.n_k_heads * 64u;
+    uint vd  = pc.n_v_heads * 32u;
+    uint conv_dim = pc.m_hh * vd + (pc.m_hh + 1u) * kd;
+
+    uint base     = (pc.lin_idx * pc.n_v_heads + hv) * 2048u + c;
+    uint row_base = base + (r0 << 5u);
+
+    float s00 = S[row_base +  0u * 32u], s01 = S[row_base +  1u * 32u];
+    float s02 = S[row_base +  2u * 32u], s03 = S[row_base +  3u * 32u];
+    float s04 = S[row_base +  4u * 32u], s05 = S[row_base +  5u * 32u];
+    float s06 = S[row_base +  6u * 32u], s07 = S[row_base +  7u * 32u];
+    float s08 = S[row_base +  8u * 32u], s09 = S[row_base +  9u * 32u];
+    float s10 = S[row_base + 10u * 32u], s11 = S[row_base + 11u * 32u];
+    float s12 = S[row_base + 12u * 32u], s13 = S[row_base + 13u * 32u];
+    float s14 = S[row_base + 14u * 32u], s15 = S[row_base + 15u * 32u];
+
+    float ssm_a = misc[pc.ssm_a_off + hv];
+    if ((pc.flags & 1u) != 0u) ssm_a = -exp(ssm_a);
+    float dtb = misc[pc.dtb_off + hv];
+
+    for (uint t = 0u; t < pc.B; ++t) {
+        uint qkv_t = t * conv_dim;
+        uint q_off = qkv_t + pc.m_hh * vd + pc.m_hh * kd + hk * 64u;
+
+        float g0 = safe_softplus(ab[pc.a_off + t * pc.n_v_heads + hv] + dtb) * ssm_a;
+        float decay = exp(g0);
+
+        float qv = (tid < 64u) ? qkv[q_off + tid] : 0.0;
+        float q_norm2 = wg_sum_128(qv * qv);
+        if (tid < 64u) {
+            s_q[tid] = qv * inversesqrt(q_norm2 + 1e-6) * pc.q_scale;
+        }
+
+        s00 *= decay; s01 *= decay; s02 *= decay; s03 *= decay;
+        s04 *= decay; s05 *= decay; s06 *= decay; s07 *= decay;
+        s08 *= decay; s09 *= decay; s10 *= decay; s11 *= decay;
+        s12 *= decay; s13 *= decay; s14 *= decay; s15 *= decay;
+
+        for (uint s = 0u; s < pc.m_hh; ++s) {
+            uint k_off = qkv_t + pc.m_hh * vd + s * kd + hk * 64u;
+            uint v_off = qkv_t + s * vd + hv * 32u;
+
+            float kv = (tid < 64u) ? qkv[k_off + tid] : 0.0;
+            float k_norm2 = wg_sum_128(kv * kv);
+            if (tid < 64u) {
+                s_k[tid] = kv * inversesqrt(k_norm2 + 1e-6);
+            }
+            barrier();
+
+            float vp = 0.0;
+            vp = fma(s00, s_k[r0 +  0u], vp); vp = fma(s01, s_k[r0 +  1u], vp);
+            vp = fma(s02, s_k[r0 +  2u], vp); vp = fma(s03, s_k[r0 +  3u], vp);
+            vp = fma(s04, s_k[r0 +  4u], vp); vp = fma(s05, s_k[r0 +  5u], vp);
+            vp = fma(s06, s_k[r0 +  6u], vp); vp = fma(s07, s_k[r0 +  7u], vp);
+            vp = fma(s08, s_k[r0 +  8u], vp); vp = fma(s09, s_k[r0 +  9u], vp);
+            vp = fma(s10, s_k[r0 + 10u], vp); vp = fma(s11, s_k[r0 + 11u], vp);
+            vp = fma(s12, s_k[r0 + 12u], vp); vp = fma(s13, s_k[r0 + 13u], vp);
+            vp = fma(s14, s_k[r0 + 14u], vp); vp = fma(s15, s_k[r0 + 15u], vp);
+            s_vp[rb][c] = vp;
+            barrier();
+
+            float v_pred = (s_vp[0][c] + s_vp[1][c]) + (s_vp[2][c] + s_vp[3][c]);
+            float beta   = safe_sigmoid(ab[pc.b_off + (t * pc.m_hh + s) * pc.n_v_heads + hv]);
+            float delta  = beta * (qkv[v_off + c] - v_pred);
+
+            s00 = fma(s_k[r0 +  0u], delta, s00); s01 = fma(s_k[r0 +  1u], delta, s01);
+            s02 = fma(s_k[r0 +  2u], delta, s02); s03 = fma(s_k[r0 +  3u], delta, s03);
+            s04 = fma(s_k[r0 +  4u], delta, s04); s05 = fma(s_k[r0 +  5u], delta, s05);
+            s06 = fma(s_k[r0 +  6u], delta, s06); s07 = fma(s_k[r0 +  7u], delta, s07);
+            s08 = fma(s_k[r0 +  8u], delta, s08); s09 = fma(s_k[r0 +  9u], delta, s09);
+            s10 = fma(s_k[r0 + 10u], delta, s10); s11 = fma(s_k[r0 + 11u], delta, s11);
+            s12 = fma(s_k[r0 + 12u], delta, s12); s13 = fma(s_k[r0 + 13u], delta, s13);
+            s14 = fma(s_k[r0 + 14u], delta, s14); s15 = fma(s_k[r0 + 15u], delta, s15);
+
+            if (s + 1u == pc.m_hh) {
+                float od = 0.0;
+                od = fma(s00, s_q[r0 +  0u], od); od = fma(s01, s_q[r0 +  1u], od);
+                od = fma(s02, s_q[r0 +  2u], od); od = fma(s03, s_q[r0 +  3u], od);
+                od = fma(s04, s_q[r0 +  4u], od); od = fma(s05, s_q[r0 +  5u], od);
+                od = fma(s06, s_q[r0 +  6u], od); od = fma(s07, s_q[r0 +  7u], od);
+                od = fma(s08, s_q[r0 +  8u], od); od = fma(s09, s_q[r0 +  9u], od);
+                od = fma(s10, s_q[r0 + 10u], od); od = fma(s11, s_q[r0 + 11u], od);
+                od = fma(s12, s_q[r0 + 12u], od); od = fma(s13, s_q[r0 + 13u], od);
+                od = fma(s14, s_q[r0 + 14u], od); od = fma(s15, s_q[r0 + 15u], od);
+                s_od[rb][c] = od;
+                barrier();
+                if (rb == 0u) {
+                    Out[t * vd + hv * 32u + c] = (s_od[0][c] + s_od[1][c]) + (s_od[2][c] + s_od[3][c]);
+                }
+            }
+            if (s + 1u < pc.m_hh) barrier();
+        }
+        // Guard s_q/s_vp/s_od reuse across tokens t -> t+1
+        if (t + 1u < pc.B) barrier();
+    }
+
+    S[row_base +  0u * 32u] = s00; S[row_base +  1u * 32u] = s01;
+    S[row_base +  2u * 32u] = s02; S[row_base +  3u * 32u] = s03;
+    S[row_base +  4u * 32u] = s04; S[row_base +  5u * 32u] = s05;
+    S[row_base +  6u * 32u] = s06; S[row_base +  7u * 32u] = s07;
+    S[row_base +  8u * 32u] = s08; S[row_base +  9u * 32u] = s09;
+    S[row_base + 10u * 32u] = s10; S[row_base + 11u * 32u] = s11;
+    S[row_base + 12u * 32u] = s12; S[row_base + 13u * 32u] = s13;
+    S[row_base + 14u * 32u] = s14; S[row_base + 15u * 32u] = s15;
+}

@@ -158,6 +158,9 @@ public:
     VkPipe p_relu2_sh{}, p_relu2_sh_b{}, p_relu2_e{}, p_relu2_em{};
     VkPipe p_router_gpu{};
     std::vector<VkPipe> p_nh_moe_gpu; // [0..n_s4_slabs-1] VRAM slabs + optional [n_s4_slabs] PCIe zero-copy cold slab
+    bool     allgpu_moe_step_enabled = true; // [v2.8] Zero-stall All-GPU single-token MoE decode (OROCHI_ALLGPU_MOE_STEP=0 disables)
+    uint64_t allgpu_moe_step_layers_run = 0;
+    uint64_t host_moe_step_syncs = 0;
     VkPipe p_pcie_eu_m{}, p_pcie_ed_m{}, p_pcie_eu_dyn{}, p_pcie_ed_dyn{}, p_pcie_eu_dyn_t{}, p_pcie_ed_dyn_t{};
     std::vector<uint32_t> kv_layer_base_u32, kv_layer_max_slots;
     // Bidirectional Decision-Model Engine (lazy-allocated only when forward_bidir_hidden() is used!)
@@ -420,6 +423,7 @@ public:
         free_pipe(p_pcie_eu_dyn_t); free_pipe(p_pcie_ed_dyn_t);
         free_buf(b_rlog_gpu); free_buf(b_route_gpu); free_buf(b_cpu_slab_vk);
         cpu_slab_gpu_active = false;
+        free_dory2_resources();
         save_and_destroy_pipeline_cache();
     }
 
@@ -435,6 +439,7 @@ public:
     #include "engine/forward_step.inc"
     #include "engine/forward_batch.inc"
     #include "engine/qwen4_mtp.inc" // [v1.2-mtp]
+    #include "engine/dory2_engine.inc" // [v2.4-dory2]
     #include "engine/vision_mmproj.inc" // [v2.0-vision]
     #include "engine/bidir_encoder.inc"
 };
