@@ -92,7 +92,7 @@ public:
     uint32_t vision_pos_emb_misc_off = 0;// [v2.0-vision]
     vision::MmprojPackedWeights vision_w;// [v2.0-vision]
     VkBuf b_mrope_pos{};                 // [v2.0-vision] binding 9 of attn_gqa_prefill
-    VkBuf b_vit_s8{}, b_vit_misc{}, b_vit_x{}, b_vit_xn{}, b_vit_ffn{}, b_vit_xq{}, b_vit_xs{}, b_vit_pos{}, b_vit_rb{}; // [v2.0-vision]
+    VkBuf b_vit_s8{}, b_vit_s8_host{}, b_vit_misc{}, b_vit_x{}, b_vit_xn{}, b_vit_ffn{}, b_vit_xq{}, b_vit_xs{}, b_vit_pos{}, b_vit_rb{}; // [v2.0-vision]
     VkPipe p_vit_patch{}, p_vit_ln_x{}, p_vit_ln_post{}, p_vit_bias_ffn{}, p_vit_bias_res_x{}, p_vit_bias_res_xn{}, p_vit_bias_out{}, p_vit_rope{}, p_vit_attn{}; // [v2.0-vision]
     VkPipe p_vit_qx_xn{}, p_vit_qx_ffn{}, p_vit_s8i_ffn{}, p_vit_s8i_out_ffn{}, p_vit_s8i_out_xn{}, p_vit_s8b_ffn{}, p_vit_s8b_out_ffn{}, p_vit_s8b_out_xn{}; // [v2.0-vision]
     VkBuf b_slab_s2, b_slab_s8{}, b_misc, b_kcache, b_vcache, b_state, b_conv, b_state_snap, b_conv_snap;

@@ -7,6 +7,8 @@
 //   - tools/mtmd/mtmd-image.cpp (smart_resize with round-half-even, bicubic a=-0.5 resize)
 //   - tools/mtmd/mtmd-subcontext.cpp & mtmd.cpp (ViT positions & decoder M-RoPE (t,y,x) layout)
 //   - src/models/qwen4exp.cpp (IMRoPE sections=[11,11,10,0], ple.image_token_id)
+// Also loads Muse Glimmer 1.5 (projector "muse-glimmer-1.5"), matching llama.cpp PR #35153:
+//   - tools/mtmd/models/muse-glimmer.cpp + the PROJECTOR_TYPE_MUSE_GLIMMER_1_5 cases of tools/mtmd/*.cpp
 
 #include "bpe_tokenizer.hpp"
 #include "model_config.hpp"
@@ -64,6 +66,13 @@ struct Qwen3VLVisionConfig {
     std::vector<uint8_t> is_deepstack_layers;
     int min_tokens = 8;
     int max_tokens = 1024; // 1024 tokens = 4096 patches (1024x1024 or 1344x768)
+    // Muse Glimmer 1.5: pre-LN, erf GELU, 32x32-patch window attention with every 4th + last layer global,
+    // axial RoPE on adjacent pairs (width first), Lanczos resize, bias-free 3-layer adapter.
+    bool is_glimmer = false;
+    int window = 0;        // attention window side in patches (= position table side)
+    int global_every = 4;
+
+    bool is_global_layer(int il) const { return !is_glimmer || il == n_layers - 1 || (il + 1) % global_every == 0; }
 
     int align_factor() const { return patch_size * spatial_merge_size; }
     int64_t min_pixels() const { return (int64_t)min_tokens * align_factor() * align_factor(); }
@@ -279,12 +288,95 @@ static inline bool decode_image_file(const std::string& path, DecodedImageRGB& o
     return decode_image_memory(buf.data(), buf.size(), out, err);
 }
 
+// Muse Glimmer grid (mtmd-image.cpp muse_glimmer_grid_size): the in-budget merged grid closest to the source aspect ratio.
+static inline void glimmer_target_size(int width, int height, int factor, int max_tokens, int& out_w, int& out_h) {
+    double nh = (double)height / factor, nw = (double)width / factor;
+    const double ratio = nh > 0.0 ? nw / nh : 1.0;
+    if (nh * nw > (double)max_tokens) {
+        nh = std::sqrt((double)max_tokens / ratio);
+        nw = nh * ratio;
+    }
+    const int hs[2] = {(int)std::floor(nh), (int)std::ceil(nh)};
+    const int ws[2] = {(int)std::floor(nw), (int)std::ceil(nw)};
+    const double target_ar = (double)height / (double)width;
+    int bh = -1, bw = -1;
+    double bd = 0.0;
+    for (int h : hs) {
+        for (int w : ws) {
+            if (h < 1 || w < 1 || (int64_t)h * w > max_tokens) continue;
+            const double d = std::fabs((double)h / (double)w - target_ar);
+            if (bh < 0 || d < bd || (d == bd && h * w > bh * bw)) { bh = h; bw = w; bd = d; }
+        }
+    }
+    if (bh < 0) { // extreme aspect ratio: no candidate fits, clamp to one row / column
+        bh = std::min(max_tokens, std::max(1, (int)std::lround(nh)));
+        bw = std::min(max_tokens / bh, std::max(1, (int)std::lround(nw)));
+    }
+    out_w = bw * factor;
+    out_h = bh * factor;
+}
+
+// Pillow-exact Lanczos-3 (mtmd-image.cpp resize_pillow): 22-bit fixed-point weights, uint8 between the two passes.
+static inline void resize_lanczos_rgb(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
+    constexpr int BITS = 22;
+    auto lanczos = [](double x) -> double {
+        if (!(-3.0 <= x && x < 3.0)) return 0.0;
+        auto sinc = [](double v) {
+            if (v == 0.0) return 1.0;
+            const double pv = v * 3.141592653589793238462643383279502884;
+            return std::sin(pv) / pv;
+        };
+        return sinc(x) * sinc(x / 3.0);
+    };
+    // Resample n_lines lines; pixels are px_step bytes apart along the axis, lines are line_step bytes apart.
+    auto pass = [&](const uint8_t* in, size_t in_px, size_t in_line, int in_n,
+                    uint8_t* out, size_t out_px, size_t out_line, int out_n, int n_lines) {
+        const double scale = (double)in_n / out_n;
+        const double fscale = std::max(1.0, scale);
+        const double support = 3.0 * fscale;
+        std::vector<double> wd;
+        std::vector<int32_t> wi;
+        for (int o = 0; o < out_n; ++o) {
+            const double center = (o + 0.5) * scale;
+            const int k0 = std::max(0, (int)(center - support + 0.5));
+            const int n = std::min(in_n, (int)(center + support + 0.5)) - k0;
+            wd.resize((size_t)n);
+            wi.resize((size_t)n);
+            double sum = 0.0;
+            for (int k = 0; k < n; ++k) sum += (wd[k] = lanczos((k + k0 - center + 0.5) * (1.0 / fscale)));
+            for (int k = 0; k < n; ++k) {
+                const double w = (sum != 0.0) ? wd[k] / sum : wd[k];
+                wi[k] = (int32_t)(w * (double)(1 << BITS) + (w < 0 ? -0.5 : 0.5));
+            }
+            for (int l = 0; l < n_lines; ++l) {
+                const uint8_t* p = in + (size_t)l * in_line + (size_t)k0 * in_px;
+                uint8_t* q = out + (size_t)l * out_line + (size_t)o * out_px;
+                for (int c = 0; c < 3; ++c) {
+                    int32_t acc = 1 << (BITS - 1);
+                    for (int k = 0; k < n; ++k) acc += (int32_t)p[(size_t)k * in_px + (size_t)c] * wi[k];
+                    q[c] = (uint8_t)std::max(0, std::min(255, acc >> BITS));
+                }
+            }
+        }
+    };
+    std::vector<uint8_t> tmp;
+    if (dw != sw) {
+        tmp.resize((size_t)dw * (size_t)sh * 3ULL);
+        pass(src, 3, (size_t)sw * 3, sw, tmp.data(), 3, (size_t)dw * 3, dw, sh);
+        src = tmp.data();
+    }
+    if (dh != sh) pass(src, (size_t)dw * 3, 3, sh, dst, (size_t)dw * 3, 3, dh, dw);
+    else std::memcpy(dst, src, (size_t)dw * (size_t)dh * 3ULL);
+}
+
 static inline VisionImageF32 preprocess_image_qwen3vl(const DecodedImageRGB& img, const Qwen3VLVisionConfig& cfg) {
     VisionImageF32 out;
     int tw = 0, th = 0;
-    smart_resize_qwen3vl(img.width, img.height, cfg.align_factor(), cfg.min_pixels(), cfg.max_pixels(), tw, th);
+    if (cfg.is_glimmer) glimmer_target_size(img.width, img.height, cfg.align_factor(), cfg.max_tokens, tw, th);
+    else smart_resize_qwen3vl(img.width, img.height, cfg.align_factor(), cfg.min_pixels(), cfg.max_pixels(), tw, th);
     std::vector<uint8_t> resized((size_t)tw * (size_t)th * 3ULL);
-    resize_bicubic_rgb(img.rgb.data(), img.width, img.height, resized.data(), tw, th);
+    if (cfg.is_glimmer) resize_lanczos_rgb(img.rgb.data(), img.width, img.height, resized.data(), tw, th);
+    else resize_bicubic_rgb(img.rgb.data(), img.width, img.height, resized.data(), tw, th);
 
     out.width  = tw;
     out.height = th;
@@ -354,11 +446,12 @@ static inline std::vector<int32_t> build_vit_positions_yx(int pw, int ph, int me
     return out;
 }
 
-// 2D bilinear interpolation of v.position_embd.weight with ALIGN_CORNERS=true,
+// 2D bilinear interpolation of v.position_embd.weight with ALIGN_CORNERS=true (Qwen3-VL) or half-pixel centers
+// with clamped edges (Muse Glimmer, ggml_interpolate BILINEAR),
 // returned in exact (ty, tx, dy, dx) spatial-merge order ([N_patches, hidden_size]).
 static inline std::vector<float> interpolate_pos_emb_bilinear(
         const float* src, int n_per_side, int hidden_size,
-        int grid_w, int grid_h, int merge_size = 2) {
+        int grid_w, int grid_h, int merge_size = 2, bool align_corners = true) {
     const int pw = grid_w / merge_size;
     const int ph = grid_h / merge_size;
     const int N  = grid_w * grid_h;
@@ -376,6 +469,10 @@ static inline std::vector<float> interpolate_pos_emb_bilinear(
                     } else {
                         double sx = (grid_w > 1) ? ((double)x * (double)(n_per_side - 1) / (double)(grid_w - 1)) : 0.0;
                         double sy = (grid_h > 1) ? ((double)y * (double)(n_per_side - 1) / (double)(grid_h - 1)) : 0.0;
+                        if (!align_corners) {
+                            sx = std::max(0.0, std::min(n_per_side - 1.0, (x + 0.5) * n_per_side / grid_w - 0.5));
+                            sy = std::max(0.0, std::min(n_per_side - 1.0, (y + 0.5) * n_per_side / grid_h - 0.5));
+                        }
                         int x0 = std::max(0, std::min(n_per_side - 1, (int)std::floor(sx)));
                         int y0 = std::max(0, std::min(n_per_side - 1, (int)std::floor(sy)));
                         int x1 = std::min(n_per_side - 1, x0 + 1);
@@ -399,6 +496,46 @@ static inline std::vector<float> interpolate_pos_emb_bilinear(
             }
         }
     }
+    return out;
+}
+
+// Muse Glimmer encoder inputs. Merged 2x2 blocks are emitted window by window, so every attention window is one
+// contiguous token range and the four patches of a merged token stay adjacent (window side is even).
+struct GlimmerLayout {
+    std::vector<int32_t> pos_hw;                       // [N, 2] RoPE positions (y, x), 1-indexed like the reference
+    std::vector<int32_t> token_of;                     // [NT] raster index of each merged token in encoder order
+    std::vector<std::pair<uint32_t, uint32_t>> windows; // (first patch, patch count)
+};
+
+static inline GlimmerLayout build_glimmer_layout(int pw, int ph, int merge_size, int window) {
+    GlimmerLayout L;
+    const int wm = window / merge_size; // window side in merged tokens
+    for (int wy = 0; wy < ph; wy += wm) {
+        for (int wx = 0; wx < pw; wx += wm) {
+            const uint32_t first = (uint32_t)(L.pos_hw.size() / 2);
+            for (int ty = wy; ty < std::min(ph, wy + wm); ++ty) {
+                for (int tx = wx; tx < std::min(pw, wx + wm); ++tx) {
+                    L.token_of.push_back(ty * pw + tx);
+                    for (int dy = 0; dy < merge_size; ++dy) {
+                        for (int dx = 0; dx < merge_size; ++dx) {
+                            L.pos_hw.push_back(ty * merge_size + dy + 1);
+                            L.pos_hw.push_back(tx * merge_size + dx + 1);
+                        }
+                    }
+                }
+            }
+            L.windows.push_back({first, (uint32_t)(L.pos_hw.size() / 2) - first});
+        }
+    }
+    return L;
+}
+
+// Reorder rows grouped per merged token from raster order into GlimmerLayout order.
+static inline std::vector<float> permute_merged_tokens(const std::vector<float>& src, const std::vector<int32_t>& token_of) {
+    std::vector<float> out(src.size());
+    const size_t row = token_of.empty() ? 0 : src.size() / token_of.size();
+    for (size_t i = 0; i < token_of.size(); ++i)
+        std::memcpy(out.data() + i * row, src.data() + (size_t)token_of[i] * row, row * 4ULL);
     return out;
 }
 
@@ -677,9 +814,12 @@ static inline MultimodalPromptPlan build_multimodal_prompt_plan(
         const std::vector<EncodedImage>& images,
         int proj_dim) {
     MultimodalPromptPlan plan;
-    const int tok_vs  = tok.token_to_id("<|vision_start|>");
-    const int tok_ve  = tok.token_to_id("<|vision_end|>");
-    const int tok_img = (cfg.image_token_id >= 0) ? cfg.image_token_id : tok.token_to_id("<|image_pad|>");
+    // Muse Glimmer: <|image_start|> + N_tok * <|patch|> + <|image_end|>, plain 1D decoder positions.
+    const bool glimmer = tok.token_to_id("<|image_start|>") >= 0 && tok.token_to_id("<|patch|>") >= 0;
+    const int tok_vs  = tok.token_to_id(glimmer ? "<|image_start|>" : "<|vision_start|>");
+    const int tok_ve  = tok.token_to_id(glimmer ? "<|image_end|>" : "<|vision_end|>");
+    const int tok_img = glimmer ? tok.token_to_id("<|patch|>")
+                      : (cfg.image_token_id >= 0) ? cfg.image_token_id : tok.token_to_id("<|image_pad|>");
 
     // Split formatted_chat around ORO_IMAGE_MARKER (preferred) or "<image>".
     std::vector<std::string> text_parts;
@@ -691,13 +831,16 @@ static inline MultimodalPromptPlan build_multimodal_prompt_plan(
         if (hit == std::string::npos) break;
         text_parts.push_back(formatted_chat.substr(pos, hit - pos));
         pos = hit + marker.size();
+        // The OpenAI parser joins content parts with '\n'; Glimmer's template puts nothing after an image.
+        if (glimmer && pos < formatted_chat.size() && formatted_chat[pos] == '\n') ++pos;
         img_used++;
     }
     if (img_used == 0 && !images.empty()) {
         // No marker present: auto-insert images right after the first "<|im_start|>user\n" (or at start).
         size_t ins = 0;
-        size_t um = formatted_chat.find("<|im_start|>user\n");
-        if (um != std::string::npos) ins = um + 17;
+        const std::string user_hdr = glimmer ? "<|start|>user<|message|>" : "<|im_start|>user\n";
+        size_t um = formatted_chat.find(user_hdr);
+        if (um != std::string::npos) ins = um + user_hdr.size();
         text_parts.push_back(formatted_chat.substr(0, ins));
         for (size_t k = 1; k < images.size(); ++k) text_parts.push_back("");
         text_parts.push_back(formatted_chat.substr(ins));
@@ -732,6 +875,7 @@ static inline MultimodalPromptPlan build_multimodal_prompt_plan(
             rope_cursor++;
         }
         auto coords = build_mrope_image_coords(rope_cursor, im.pw, im.ph);
+        if (glimmer) for (int k = 0; k < im.n_tokens; ++k) coords[k] = {rope_cursor + k, rope_cursor + k, rope_cursor + k, 0};
         for (int k = 0; k < im.n_tokens; ++k) {
             plan.tok_ids.push_back(tok_img >= 0 ? tok_img : 0);
             plan.embd_slot.push_back(img_slot_cursor++);
@@ -741,7 +885,7 @@ static inline MultimodalPromptPlan build_multimodal_prompt_plan(
                                   im.embd.begin(),
                                   im.embd.begin() + (size_t)im.n_tokens * (size_t)proj_dim);
         plan.total_img_tokens += im.n_tokens;
-        rope_cursor += std::max(im.pw, im.ph);
+        rope_cursor += glimmer ? im.n_tokens : std::max(im.pw, im.ph);
         if (tok_ve >= 0) {
             plan.tok_ids.push_back(tok_ve);
             plan.embd_slot.push_back(-1);
@@ -758,7 +902,7 @@ static inline MultimodalPromptPlan build_multimodal_prompt_plan(
     return plan;
 }
 
-// Standalone GGUF v2/v3 parser & FMT_S8 packer for Qwen3-VL / Qwen4-35B-A3B mmproj files.
+// Standalone GGUF v2/v3 parser & FMT_S8 packer for Qwen3-VL / Qwen4-35B-A3B / Muse Glimmer 1.5 mmproj files.
 struct MmprojPackedWeights {
     Qwen3VLVisionConfig cfg;
     struct MatDesc { uint64_t off_q = 0, off_s = 0; int M = 0, K = 0; };
@@ -772,6 +916,9 @@ struct MmprojPackedWeights {
     uint32_t post_ln_w = 0, post_ln_b = 0;
     uint32_t mm0_b = 0, mm2_b = 0;
     MatDesc mm0_w, mm2_w;
+    uint32_t pre_ln_w = 0, pre_ln_b = 0; // Muse Glimmer only
+    MatDesc mm1_w;                       // Muse Glimmer only
+    uint64_t layer_bytes = 0;            // s8_slab is n_layers equal-sized layer blocks, then the merger
     int pos_emb_per_side = 48;
     std::vector<float> pos_emb_table; // [pos_emb_per_side^2 * H_v] FP32 (CPU-interpolated per image size)
     std::vector<LayerDesc> layers;
@@ -884,9 +1031,11 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
 
     auto& cfg = out.cfg;
     if (auto it = kv_s.find("clip.projector_type"); it != kv_s.end()) cfg.projector_type = it->second;
-    if (cfg.projector_type != "qwen3vl_merger") {
+    else if (auto iv = kv_s.find("clip.vision.projector_type"); iv != kv_s.end()) cfg.projector_type = iv->second;
+    cfg.is_glimmer = (cfg.projector_type == "muse-glimmer-1.5");
+    if (cfg.projector_type != "qwen3vl_merger" && !cfg.is_glimmer) {
         std::fclose(f);
-        err = "Unsupported mmproj projector_type: " + cfg.projector_type + " (expected qwen3vl_merger)";
+        err = "Unsupported mmproj projector_type: " + cfg.projector_type + " (expected qwen3vl_merger or muse-glimmer-1.5)";
         return false;
     }
     auto gi = [&](const char* k, int def) { auto it = kv_i.find(k); return it != kv_i.end() ? (int)it->second : def; };
@@ -961,6 +1110,21 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
             }
             return true;
         }
+        if (t.type == 3 && (ne % 32) == 0) { // Q4_1: fp16 scale, fp16 min, 32 unsigned nibbles (low 16 first)
+            const size_t nb = (size_t)ne / 32ULL;
+            std::vector<uint8_t> tmp(nb * 20ULL);
+            if (!rd_exact(tmp.data(), tmp.size())) return false;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = tmp.data() + b * 20ULL;
+                uint16_t dh[2]; std::memcpy(dh, bp, 4);
+                const float d = fp16_to_f32(dh[0]), m = fp16_to_f32(dh[1]);
+                for (int j = 0; j < 16; ++j) {
+                    dst[b * 32ULL + j]      = d * (float)(bp[4 + j] & 15) + m;
+                    dst[b * 32ULL + 16 + j] = d * (float)(bp[4 + j] >> 4) + m;
+                }
+            }
+            return true;
+        }
         err = "Unsupported dtype " + std::to_string(t.type) + " for " + name;
         return false;
     };
@@ -981,9 +1145,10 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
     {
         std::vector<float> pw0, pw1, pb;
         if (!read_tensor_f32("v.patch_embd.weight", pw0, (int64_t)H * Kpatch) ||
-            !read_tensor_f32("v.patch_embd.bias", pb, H)) {
+            (!cfg.is_glimmer && !read_tensor_f32("v.patch_embd.bias", pb, H))) {
             std::fclose(f); return false;
         }
+        pb.resize(H, 0.0f); // Muse Glimmer has no patch bias
         if (tensors.count("v.patch_embd.weight.1")) {
             if (!read_tensor_f32("v.patch_embd.weight.1", pw1, (int64_t)H * Kpatch)) {
                 std::fclose(f); return false;
@@ -1004,6 +1169,10 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
             std::fclose(f); err = "Invalid v.position_embd.weight shape"; return false;
         }
         out.pos_emb_per_side = side;
+        if (cfg.is_glimmer) {
+            cfg.window = side;
+            if (side % cfg.spatial_merge_size != 0) { std::fclose(f); err = "Unsupported window size in mmproj"; return false; }
+        }
         if (!read_tensor_f32("v.position_embd.weight", out.pos_emb_table, (int64_t)n_pos * H)) {
             std::fclose(f); return false;
         }
@@ -1017,15 +1186,22 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
         tot_s8 += s8_mat_bytes(FP, H);    // ffn_up (rows padded F -> FP)
         tot_s8 += s8_mat_bytes(H, FP);    // ffn_down (cols padded F -> FP)
     }
-    tot_s8 += s8_mat_bytes(Mdim, Mdim);         // mm.0
-    tot_s8 += s8_mat_bytes(cfg.proj_dim, Mdim); // mm.2
+    out.layer_bytes = (cfg.n_layers > 0) ? tot_s8 / (uint64_t)cfg.n_layers : 0;
+    int mm_hidden = Mdim;
+    if (cfg.is_glimmer) {
+        auto it = tensors.find("mm.1.weight");
+        if (it == tensors.end()) { std::fclose(f); err = "Missing tensor in mmproj: mm.1.weight"; return false; }
+        mm_hidden = (int)it->second.d[0];
+        if (mm_hidden <= 0 || (mm_hidden % 128) != 0) { std::fclose(f); err = "Unsupported adapter width in mmproj"; return false; }
+        tot_s8 += s8_mat_bytes(mm_hidden, mm_hidden); // mm.1
+    }
+    tot_s8 += s8_mat_bytes(mm_hidden, Mdim);         // mm.0
+    tot_s8 += s8_mat_bytes(cfg.proj_dim, mm_hidden); // mm.2
     out.s8_slab.assign(std::max<uint64_t>(256ULL, tot_s8), 0);
     uint64_t cur_s8 = 0;
 
-    auto pack_s8_matrix = [&](const std::string& name, int M_src, int K_src, int M_pad, int K_pad,
-                              MmprojPackedWeights::MatDesc& dst) -> bool {
-        std::vector<float> wf;
-        if (!read_tensor_f32(name, wf, (int64_t)M_src * K_src)) return false;
+    auto pack_s8_floats = [&](const std::vector<float>& wf, int M_src, int K_src, int M_pad, int K_pad,
+                              MmprojPackedWeights::MatDesc& dst) {
         uint64_t qb = s8_q_bytes(M_pad, K_pad);
         uint64_t sb = s8_scale_bytes(M_pad, K_pad);
         dst.off_q = cur_s8;
@@ -1047,6 +1223,22 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
                 quant32_s8(row_pad.data() + (g << 5), rq + (g << 5), rs + g);
             }
         }
+    };
+    auto pack_s8_matrix = [&](const std::string& name, int M_src, int K_src, int M_pad, int K_pad,
+                              MmprojPackedWeights::MatDesc& dst) -> bool {
+        std::vector<float> wf;
+        if (!read_tensor_f32(name, wf, (int64_t)M_src * K_src)) return false;
+        pack_s8_floats(wf, M_src, K_src, M_pad, K_pad, dst);
+        return true;
+    };
+    // Muse Glimmer stores q/k/v separately: concatenate them into the fused layout the attention shader reads.
+    auto read_qkv = [&](const std::string& bp, const char* suffix, int64_t n_each, std::vector<float>& dst) -> bool {
+        dst.clear();
+        std::vector<float> part;
+        for (const char* q : {"attn_q.", "attn_k.", "attn_v."}) {
+            if (!read_tensor_f32(bp + q + suffix, part, n_each)) return false;
+            dst.insert(dst.end(), part.begin(), part.end());
+        }
         return true;
     };
 
@@ -1059,13 +1251,19 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
         if (!read_tensor_f32(bp + "ln1.bias", tmp, H))        { std::fclose(f); return false; } L.ln1_b  = alloc_misc(tmp);
         if (!read_tensor_f32(bp + "ln2.weight", tmp, H))      { std::fclose(f); return false; } L.ln2_w  = alloc_misc(tmp);
         if (!read_tensor_f32(bp + "ln2.bias", tmp, H))        { std::fclose(f); return false; } L.ln2_b  = alloc_misc(tmp);
-        if (!read_tensor_f32(bp + "attn_qkv.bias", tmp, 3*H)) { std::fclose(f); return false; } L.qkv_b  = alloc_misc(tmp);
+        if (!(cfg.is_glimmer ? read_qkv(bp, "bias", H, tmp)
+                             : read_tensor_f32(bp + "attn_qkv.bias", tmp, 3*H))) { std::fclose(f); return false; } L.qkv_b = alloc_misc(tmp);
         if (!read_tensor_f32(bp + "attn_out.bias", tmp, H))   { std::fclose(f); return false; } L.out_b  = alloc_misc(tmp);
         if (!read_tensor_f32(bp + "ffn_up.bias", tmp, F))     { std::fclose(f); return false; } L.up_b   = alloc_misc(tmp);
         if (!read_tensor_f32(bp + "ffn_down.bias", tmp, H))   { std::fclose(f); return false; } L.down_b = alloc_misc(tmp);
 
-        if (!pack_s8_matrix(bp + "attn_qkv.weight", 3*H, H, 3*H, H, L.qkv_w) ||
-            !pack_s8_matrix(bp + "attn_out.weight", H, H, H, H, L.out_w) ||
+        if (cfg.is_glimmer) {
+            if (!read_qkv(bp, "weight", (int64_t)H * H, tmp)) { std::fclose(f); return false; }
+            pack_s8_floats(tmp, 3*H, H, 3*H, H, L.qkv_w);
+        } else if (!pack_s8_matrix(bp + "attn_qkv.weight", 3*H, H, 3*H, H, L.qkv_w)) {
+            std::fclose(f); return false;
+        }
+        if (!pack_s8_matrix(bp + "attn_out.weight", H, H, H, H, L.out_w) ||
             !pack_s8_matrix(bp + "ffn_up.weight", F, H, FP, H, L.up_w) ||
             !pack_s8_matrix(bp + "ffn_down.weight", H, F, H, FP, L.down_w)) {
             std::fclose(f); return false;
@@ -1075,6 +1273,27 @@ static inline bool load_mmproj_gguf(const std::string& path, MmprojPackedWeights
     std::vector<float> tmp;
     if (!read_tensor_f32("v.post_ln.weight", tmp, H))      { std::fclose(f); return false; } out.post_ln_w = alloc_misc(tmp);
     if (!read_tensor_f32("v.post_ln.bias", tmp, H))        { std::fclose(f); return false; } out.post_ln_b = alloc_misc(tmp);
+    if (cfg.is_glimmer) {
+        if (!read_tensor_f32("v.pre_ln.weight", tmp, H))   { std::fclose(f); return false; } out.pre_ln_w = alloc_misc(tmp);
+        if (!read_tensor_f32("v.pre_ln.bias", tmp, H))     { std::fclose(f); return false; } out.pre_ln_b = alloc_misc(tmp);
+        // The adapter has no biases: one shared zero vector feeds the bias+GELU shader.
+        out.mm0_b = out.mm2_b = alloc_misc(std::vector<float>((size_t)std::max(mm_hidden, cfg.proj_dim), 0.0f));
+        // Pixel shuffle is channel-major (input c*4+s) while encoder rows are patch-major (s*H+c): permute mm.0 columns.
+        const int m2 = cfg.spatial_merge_size * cfg.spatial_merge_size;
+        if (!read_tensor_f32("mm.0.weight", tmp, (int64_t)mm_hidden * Mdim)) { std::fclose(f); return false; }
+        std::vector<float> w0(tmp.size());
+        for (int r = 0; r < mm_hidden; ++r) {
+            const float* src = tmp.data() + (size_t)r * (size_t)Mdim;
+            float* dst = w0.data() + (size_t)r * (size_t)Mdim;
+            for (int c = 0; c < H; ++c)
+                for (int sub = 0; sub < m2; ++sub) dst[sub * H + c] = src[c * m2 + sub];
+        }
+        pack_s8_floats(w0, mm_hidden, Mdim, mm_hidden, Mdim, out.mm0_w);
+        const bool ok = pack_s8_matrix("mm.1.weight", mm_hidden, mm_hidden, mm_hidden, mm_hidden, out.mm1_w) &&
+                        pack_s8_matrix("mm.2.weight", cfg.proj_dim, mm_hidden, cfg.proj_dim, mm_hidden, out.mm2_w);
+        std::fclose(f);
+        return ok;
+    }
     if (!read_tensor_f32("mm.0.bias", tmp, Mdim))          { std::fclose(f); return false; } out.mm0_b     = alloc_misc(tmp);
     if (!read_tensor_f32("mm.2.bias", tmp, cfg.proj_dim))  { std::fclose(f); return false; } out.mm2_b     = alloc_misc(tmp);
     if (!pack_s8_matrix("mm.0.weight", Mdim, Mdim, Mdim, Mdim, out.mm0_w) ||
